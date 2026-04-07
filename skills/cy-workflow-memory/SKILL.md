@@ -19,6 +19,7 @@ Maintain the workflow memory files provided by the caller.
 1. Load the memory state before editing code.
    - Read the shared workflow memory file and the current task memory file before making any code change.
    - Treat these files as mandatory context for the run, not optional notes.
+   - Treat prior verification notes inside memory as stale until re-proven on the current tree. Memory is not fresh verification evidence.
    - If the caller marks either file for compaction, read `references/memory-guidelines.md` and compact that file before proceeding with implementation.
 
 2. Keep memory current while the task runs.
@@ -38,6 +39,7 @@ Maintain the workflow memory files provided by the caller.
 - Do not duplicate facts that are obvious from the repository, git diff, task file, or PRD documents.
 - Do not read unrelated task memory files unless the shared workflow memory or the caller explicitly points to them.
 - Keep shared memory durable and cross-task. Keep task memory local and operational.
+- If memory claims a branch is already verified, committed, or complete, confirm that claim from the current repository state and fresh command output before relying on it.
 
 ## Promotion Decision Test
 

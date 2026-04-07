@@ -40,6 +40,39 @@ func TestSessionViewModelMergesChunkedAgentText(t *testing.T) {
 	}
 }
 
+func TestSessionViewModelFailedStatusDoesNotCreateRuntimeNotice(t *testing.T) {
+	t.Parallel()
+
+	viewModel := newSessionViewModel()
+	snapshot, changed := viewModel.Apply(model.SessionUpdate{Status: model.StatusFailed})
+	if !changed {
+		t.Fatal("expected failed status to update session metadata")
+	}
+	if snapshot.Session.Status != model.StatusFailed {
+		t.Fatalf("expected failed session status, got %q", snapshot.Session.Status)
+	}
+	if len(snapshot.Entries) != 0 {
+		t.Fatalf("expected no transcript entries for failed status alone, got %#v", snapshot.Entries)
+	}
+}
+
+func TestSessionViewModelIgnoresLateBlocklessToolUpdates(t *testing.T) {
+	t.Parallel()
+
+	viewModel := newSessionViewModel()
+	snapshot, changed := viewModel.Apply(model.SessionUpdate{
+		Kind:          model.UpdateKindToolCallUpdated,
+		ToolCallID:    "tool-missing",
+		ToolCallState: model.ToolCallStateFailed,
+	})
+	if changed {
+		t.Fatalf("expected late blockless tool update to be ignored, got %#v", snapshot.Entries)
+	}
+	if len(snapshot.Entries) != 0 {
+		t.Fatalf("expected no transcript entries, got %#v", snapshot.Entries)
+	}
+}
+
 func TestSessionViewModelUpsertsToolCallByIDWithoutSyntheticSummary(t *testing.T) {
 	t.Parallel()
 
@@ -201,7 +234,7 @@ func TestSessionViewModelToolCallScenarios(t *testing.T) {
 			},
 		},
 		{
-			name: "create a failure placeholder when tool call updates arrive before start",
+			name: "use update blocks when tool call updates arrive before start",
 			setup: func(t *testing.T) []model.SessionUpdate {
 				t.Helper()
 				return nil
@@ -233,20 +266,20 @@ func TestSessionViewModelToolCallScenarios(t *testing.T) {
 				t.Helper()
 
 				if len(snapshot.Entries) != 1 {
-					t.Fatalf("expected one tool placeholder entry, got %#v", snapshot.Entries)
+					t.Fatalf("expected one tool entry, got %#v", snapshot.Entries)
 				}
 				entry := snapshot.Entries[0]
 				if entry.Kind != transcriptEntryToolCall {
 					t.Fatalf("expected tool entry, got %#v", entry)
 				}
-				if entry.ToolCallState != model.ToolCallStateFailed {
-					t.Fatalf("expected failed placeholder state, got %q", entry.ToolCallState)
+				if entry.ToolCallState != model.ToolCallStateCompleted {
+					t.Fatalf("expected completed tool state, got %q", entry.ToolCallState)
 				}
-				if entry.Title != "Tool call not found" {
-					t.Fatalf("expected missing-tool title, got %q", entry.Title)
+				if entry.Title != "Read README.md" {
+					t.Fatalf("expected update-derived tool title, got %q", entry.Title)
 				}
-				if entry.Preview != "Tool call not found" {
-					t.Fatalf("expected missing-tool preview, got %q", entry.Preview)
+				if entry.Preview != "README.md" {
+					t.Fatalf("expected update-derived preview, got %q", entry.Preview)
 				}
 			},
 		},

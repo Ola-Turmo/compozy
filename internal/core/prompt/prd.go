@@ -29,6 +29,7 @@ func buildPRDTaskPrompt(task model.IssueEntry, autoCommit bool, memory *Workflow
 		buildTaskContextSection(taskData),
 		buildPRDRequiredSkillsSection(),
 		buildPRDExecutionRulesSection(prdDir, autoCommit),
+		buildPRDToolDisciplineSection(),
 		buildWorkflowMemorySection(memory),
 		fmt.Sprintf("## Task Specification\n\n%s", task.Content),
 		buildTaskFilesSection(task.AbsPath, tasksFile, prdDir, autoCommit),
@@ -75,6 +76,23 @@ func buildPRDExecutionRulesSection(prdDir string, autoCommit bool) string {
 	sb.WriteString(
 		"- Use installed `cy-final-verify` before any completion claim or automatic commit.\n",
 	)
+	sb.WriteString(
+		"- Treat verification command exit codes and timeout signals as the source of truth. " +
+			"A command that exits non-zero or times out means the task is not verified, even if later notes sound successful.\n",
+	)
+	sb.WriteString(
+		"- Treat every `Required verification` block as an ordered checklist. " +
+			"Run each listed command in sequence, and after one succeeds immediately continue to the next " +
+			"until the list is exhausted or one command fails/times out.\n",
+	)
+	sb.WriteString(
+		"- If any required verification command exits non-zero or times out, stop the sequence immediately. " +
+			"Do not continue to later required verification commands in that pass.\n",
+	)
+	sb.WriteString(
+		"- Do not reinterpret a failing required verification command as unrelated, acceptable, or already satisfied. " +
+			"The recorded exit status wins.\n",
+	)
 	if autoCommit {
 		sb.WriteString("- Automatic commits are enabled for this run, " +
 			"but only after clean verification, self-review, and tracking updates.\n")
@@ -83,6 +101,38 @@ func buildPRDExecutionRulesSection(prdDir string, autoCommit bool) string {
 	}
 	sb.WriteString("</critical>")
 	return sb.String()
+}
+
+func buildPRDToolDisciplineSection() string {
+	lines := []string{
+		"## Tool Discipline",
+		"",
+		"- For ACP edit tools, obey the tool schema exactly. If the tool expects an `edits` array, " +
+			"send a real array, not a JSON string.",
+		"- When an edit entry requires `oldText` and `newText`, provide both. " +
+			"Do not omit required fields.",
+		"- Prefer small, targeted edits when the surrounding text is stable.",
+		"- Do not assume shell state persists between Bash calls. Every shell invocation must " +
+			"include its own `cd` or use absolute paths.",
+		"- Prefer a full-file rewrite instead of brittle multi-edit exact-match patching " +
+			"when the file is already in flux or the replacement block is large.",
+		"- After any edit validation error or exact-text-match failure, re-read the file " +
+			"before retrying. Do not blindly resend the same payload.",
+		"- When editing repeated sections such as markdown lists, test suites, or repeated helpers, " +
+			"anchor the edit with enough surrounding context to make the match unique.",
+		"- If a repeated-section edit is still brittle after re-reading, rewrite the containing " +
+			"section from the current file contents instead of forcing another exact-match patch.",
+		"- Before inserting a new test or code block into an existing suite, re-read the closing " +
+			"boundary and ensure the insertion stays inside the intended block.",
+		"- After any large rewrite or shell-generated file change, immediately re-read the affected " +
+			"slice and run the narrowest relevant syntax or type check before moving on.",
+		"- If you need to inspect exact whitespace, quoting, or byte-level content before " +
+			"another edit, use a read or shell inspection first and then regenerate the edit " +
+			"from the current file state.",
+		"- Treat shell quoting as part of the implementation surface. Before running a complex " +
+			"inline shell or script command, simplify it or inspect it so escaping errors do not derail the task.",
+	}
+	return strings.Join(lines, "\n")
 }
 
 func buildWorkflowMemorySection(memory *WorkflowMemoryContext) string {
@@ -99,6 +149,15 @@ func buildWorkflowMemorySection(memory *WorkflowMemoryContext) string {
 	sb.WriteString(
 		"- Read both memory files before implementation. " +
 			"Promote durable cross-task context only to shared workflow memory.\n",
+	)
+	sb.WriteString(
+		"- Treat workflow memory as advisory context, not fresh proof. " +
+			"If any memory entry conflicts with the repository, task specification, or command output you just ran, " +
+			"trust the repository and fresh command output, then correct the memory file.\n",
+	)
+	sb.WriteString(
+		"- Never treat prior verification notes in workflow memory as current verification evidence. " +
+			"Re-run the required verification commands yourself on the current tree before claiming success.\n",
 	)
 	sb.WriteString(
 		"- Keep task-local decisions, learnings, touched surfaces, and corrections in the current task memory file.\n",
@@ -126,6 +185,10 @@ func buildPRDSystemPromptAddendum(memory *WorkflowMemoryContext) string {
 		"Read the workflow memory files before editing code:",
 		"- shared workflow memory: `" + memory.WorkflowPath + "`",
 		"- current task memory: `" + memory.TaskPath + "`",
+		"Treat workflow memory as advisory context, not fresh proof. " +
+			"If it conflicts with the repository, task spec, or fresh command output, correct the memory.",
+		"Never treat prior verification notes in workflow memory as current verification evidence. " +
+			"Re-run the required verification commands yourself on the current tree before claiming success.",
 		"Update task memory when objectives, decisions, learnings, touched surfaces, or corrections change.",
 		"Promote only durable cross-task context into shared workflow memory.",
 	}
@@ -154,6 +217,10 @@ func buildTaskFilesSection(taskAbsPath, tasksFile, prdDir string, autoCommit boo
 	)
 	sb.WriteString("- Update task checkboxes and task status only after " +
 		"implementation, verification evidence, and self-review are complete.\n")
+	sb.WriteString("- If any required verification command fails or times out, do not mark the task complete, " +
+		"do not update memory as passing, and do not commit or push.\n")
+	sb.WriteString("- A partial prefix of the required verification list is still incomplete verification. " +
+		"Do not stop after only the first passing commands.\n")
 	sb.WriteString("- Update the master tasks file only when the current task is actually complete.\n")
 	sb.WriteString(
 		"- Keep tracking-only files out of automatic commits unless the repository explicitly requires them to be staged.\n",
@@ -164,5 +231,7 @@ func buildTaskFilesSection(taskAbsPath, tasksFile, prdDir string, autoCommit boo
 	} else {
 		sb.WriteString("- Do not create an automatic commit for this run. Leave the diff ready for manual review.\n")
 	}
+	sb.WriteString("- If the task specification separately requires a push, only push after the latest required " +
+		"verification commands succeed on the current tree without timeouts.\n")
 	return sb.String()
 }

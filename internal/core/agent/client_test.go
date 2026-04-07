@@ -143,6 +143,40 @@ func TestClientCreateSessionAppliesFullAccessSessionModeWhenSupported(t *testing
 	}
 }
 
+func TestClientCreateSessionAppliesReasoningSessionModeWhenSupported(t *testing.T) {
+	t.Parallel()
+
+	scenario := helperScenario{
+		ExpectedCWD:               t.TempDir(),
+		ExpectedPrompt:            "run with high reasoning",
+		ExpectedSessionModeID:     "high",
+		UseReasoningAsSessionMode: true,
+		StopReason:                string(acp.StopReasonEndTurn),
+	}
+
+	client := newTestClientWithConfig(t, scenario, func(cfg *ClientConfig) {
+		cfg.ReasoningEffort = "high"
+	})
+	session, err := client.CreateSession(context.Background(), SessionRequest{
+		WorkingDir: scenario.ExpectedCWD,
+		Prompt:     []byte(scenario.ExpectedPrompt),
+	})
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+
+	updates := collectSessionUpdates(t, session)
+	if len(updates) != 1 {
+		t.Fatalf("unexpected updates length: %d", len(updates))
+	}
+	if updates[0].Status != model.StatusCompleted {
+		t.Fatalf("unexpected final status: %q", updates[0].Status)
+	}
+	if err := client.Close(); err != nil {
+		t.Fatalf("close client: %v", err)
+	}
+}
+
 func TestClientResumeSessionLoadsExistingSessionAndSuppressesReplay(t *testing.T) {
 	t.Parallel()
 
@@ -704,20 +738,21 @@ func TestACPHelperProcess(_ *testing.T) {
 }
 
 type helperScenario struct {
-	SessionID               string              `json:"session_id,omitempty"`
-	ExpectedCWD             string              `json:"expected_cwd,omitempty"`
-	ExpectedLoadSessionID   string              `json:"expected_load_session_id,omitempty"`
-	ExpectedPrompt          string              `json:"expected_prompt,omitempty"`
-	ExpectedSessionModeID   string              `json:"expected_session_mode_id,omitempty"`
-	SupportsLoadSession     bool                `json:"supports_load_session,omitempty"`
-	SessionMeta             map[string]any      `json:"session_meta,omitempty"`
-	ReplayUpdatesOnLoad     []acp.SessionUpdate `json:"replay_updates_on_load,omitempty"`
-	Updates                 []acp.SessionUpdate `json:"updates,omitempty"`
-	StopReason              string              `json:"stop_reason,omitempty"`
-	BlockUntilCancel        bool                `json:"block_until_cancel,omitempty"`
-	NewSessionError         *helperRequestError `json:"new_session_error,omitempty"`
-	PromptError             *helperRequestError `json:"prompt_error,omitempty"`
-	PromptErrorAfterUpdates bool                `json:"prompt_error_after_updates,omitempty"`
+	SessionID                 string              `json:"session_id,omitempty"`
+	ExpectedCWD               string              `json:"expected_cwd,omitempty"`
+	ExpectedLoadSessionID     string              `json:"expected_load_session_id,omitempty"`
+	ExpectedPrompt            string              `json:"expected_prompt,omitempty"`
+	ExpectedSessionModeID     string              `json:"expected_session_mode_id,omitempty"`
+	UseReasoningAsSessionMode bool                `json:"use_reasoning_as_session_mode,omitempty"`
+	SupportsLoadSession       bool                `json:"supports_load_session,omitempty"`
+	SessionMeta               map[string]any      `json:"session_meta,omitempty"`
+	ReplayUpdatesOnLoad       []acp.SessionUpdate `json:"replay_updates_on_load,omitempty"`
+	Updates                   []acp.SessionUpdate `json:"updates,omitempty"`
+	StopReason                string              `json:"stop_reason,omitempty"`
+	BlockUntilCancel          bool                `json:"block_until_cancel,omitempty"`
+	NewSessionError           *helperRequestError `json:"new_session_error,omitempty"`
+	PromptError               *helperRequestError `json:"prompt_error,omitempty"`
+	PromptErrorAfterUpdates   bool                `json:"prompt_error_after_updates,omitempty"`
 }
 
 type helperRequestError struct {
@@ -882,7 +917,13 @@ func newTestClientWithConfig(t *testing.T, scenario helperScenario, configure fu
 			"GO_WANT_ACP_HELPER_PROCESS": "1",
 			"GO_ACP_SCENARIO":            string(scenarioJSON),
 		},
-		FullAccessModeID:   scenario.ExpectedSessionModeID,
+		FullAccessModeID: scenario.ExpectedSessionModeID,
+		ReasoningModeID: func(reasoningEffort string) string {
+			if !scenario.UseReasoningAsSessionMode {
+				return ""
+			}
+			return reasoningEffort
+		},
 		UsesBootstrapModel: true,
 		BootstrapArgs: func(_, _ string, _ []string, _ string) []string {
 			return []string{"-test.run=TestACPHelperProcess", "--"}

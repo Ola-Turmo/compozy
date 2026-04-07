@@ -200,6 +200,21 @@ func (c *executorController) emitShutdownFallback(format string, args ...any) {
 	fmt.Fprintf(os.Stderr, format, args...)
 }
 
+func sendUIUpdateNonBlocking(uiCh chan uiMsg, msg uiMsg) {
+	if uiCh == nil {
+		return
+	}
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			return
+		}
+	}()
+	select {
+	case uiCh <- msg:
+	default:
+	}
+}
+
 func (c *executorController) requestShutdown(req uiQuitRequest) {
 	force := req == uiQuitRequestForce
 	select {
@@ -299,7 +314,10 @@ func (l *jobLifecycle) startAttempt(attempt int, maxAttempts int, timeout time.D
 		return
 	}
 	if l.execCtx.uiCh != nil {
-		l.execCtx.uiCh <- jobStartedMsg{Index: l.index, Attempt: attempt, MaxAttempts: maxAttempts}
+		sendUIUpdateNonBlocking(
+			l.execCtx.uiCh,
+			jobStartedMsg{Index: l.index, Attempt: attempt, MaxAttempts: maxAttempts},
+		)
 	}
 }
 
@@ -311,12 +329,12 @@ func (l *jobLifecycle) markRetry(failure failInfo, nextAttempt int, maxAttempts 
 	l.job.exitCode = failure.exitCode
 	l.job.failure = failure.err.Error()
 	if l.execCtx.uiCh != nil {
-		l.execCtx.uiCh <- jobRetryMsg{
+		sendUIUpdateNonBlocking(l.execCtx.uiCh, jobRetryMsg{
 			Index:       l.index,
 			Attempt:     nextAttempt,
 			MaxAttempts: maxAttempts,
 			Reason:      failure.err.Error(),
-		}
+		})
 	}
 }
 
@@ -332,9 +350,12 @@ func (l *jobLifecycle) markGiveUp(failure failInfo) {
 	}
 	atomic.AddInt32(&l.execCtx.failed, 1)
 	if l.execCtx.uiCh != nil {
-		l.execCtx.uiCh <- jobFinishedMsg{Index: l.index, Success: false, ExitCode: l.lastExitCode}
+		sendUIUpdateNonBlocking(
+			l.execCtx.uiCh,
+			jobFinishedMsg{Index: l.index, Success: false, ExitCode: l.lastExitCode},
+		)
 		if l.lastFailure != nil {
-			l.execCtx.uiCh <- jobFailureMsg{Failure: *l.lastFailure}
+			sendUIUpdateNonBlocking(l.execCtx.uiCh, jobFailureMsg{Failure: *l.lastFailure})
 		}
 		return
 	}
@@ -358,7 +379,7 @@ func (l *jobLifecycle) markSuccess() {
 	l.job.exitCode = 0
 	l.job.failure = ""
 	if l.execCtx.uiCh != nil {
-		l.execCtx.uiCh <- jobFinishedMsg{Index: l.index, Success: true, ExitCode: 0}
+		sendUIUpdateNonBlocking(l.execCtx.uiCh, jobFinishedMsg{Index: l.index, Success: true, ExitCode: 0})
 	}
 }
 
@@ -387,9 +408,12 @@ func (l *jobLifecycle) markCanceled(exitCode int) {
 	}
 	atomic.AddInt32(&l.execCtx.failed, 1)
 	if l.execCtx.uiCh != nil {
-		l.execCtx.uiCh <- jobFinishedMsg{Index: l.index, Success: false, ExitCode: exitCodeCanceled}
+		sendUIUpdateNonBlocking(
+			l.execCtx.uiCh,
+			jobFinishedMsg{Index: l.index, Success: false, ExitCode: exitCodeCanceled},
+		)
 		if l.lastFailure != nil {
-			l.execCtx.uiCh <- jobFailureMsg{Failure: *l.lastFailure}
+			sendUIUpdateNonBlocking(l.execCtx.uiCh, jobFailureMsg{Failure: *l.lastFailure})
 		}
 		return
 	}
@@ -612,7 +636,7 @@ func (j *jobExecutionContext) publishShutdownStatus(state shutdownState) {
 	if j.uiCh == nil {
 		return
 	}
-	j.uiCh <- shutdownStatusMsg{State: state}
+	sendUIUpdateNonBlocking(j.uiCh, shutdownStatusMsg{State: state})
 }
 
 func (j *jobExecutionContext) launchWorkers(jobCtx context.Context) {
@@ -947,6 +971,7 @@ func executeJobWithTimeout(
 		aggregateUsage,
 		aggregateMu,
 		activity,
+		cancel,
 		runtimeLoggerFor(cfg, useUI),
 		trackClient,
 	)
@@ -1030,6 +1055,20 @@ func createLogFile(path string) (*os.File, error) {
 	return file, nil
 }
 
+func appendLogLine(path string, line string) {
+	if strings.TrimSpace(path) == "" || strings.TrimSpace(line) == "" {
+		return
+	}
+	file, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return
+	}
+	defer file.Close()
+	if _, err := file.WriteString(line + "\n"); err != nil {
+		return
+	}
+}
+
 func handleNilExecution(j *job, index int, emitHuman bool) jobAttemptResult {
 	codeFileLabel := strings.Join(j.codeFiles, ", ")
 	failure := failInfo{
@@ -1065,23 +1104,7 @@ func executeSessionAndResolve(
 
 	select {
 	case <-execution.session.Done():
-		streamErr := <-streamErrCh
-		if streamErr != nil {
-			if err := execution.handler.HandleCompletion(streamErr); err != nil {
-				execution.logger.Warn("failed to finalize ACP session handler after stream error", "error", err)
-			}
-			appendLinesToBuffer(j.errBuffer, []string{"ACP session error: " + streamErr.Error()})
-			return buildFailureResult(streamErr, -1, j, index, emitHuman)
-		}
-
-		sessionErr := execution.session.Err()
-		if err := execution.handler.HandleCompletion(sessionErr); err != nil {
-			execution.logger.Warn("failed to finalize ACP session handler", "error", err)
-		}
-		if sessionErr != nil {
-			appendLinesToBuffer(j.errBuffer, []string{"ACP session error: " + sessionErr.Error()})
-		}
-		return handleSessionCompletion(ctx, sessionErr, timeout, j, index, emitHuman)
+		return resolveCompletedSession(ctx, timeout, execution, j, index, emitHuman, streamErrCh)
 	case <-ctx.Done():
 		cancelErr := context.Cause(ctx)
 		if cancelErr == nil {
@@ -1100,6 +1123,9 @@ func executeSessionAndResolve(
 				timeout,
 			)
 		}
+		if isRequiredVerificationAbort(cancelErr) {
+			return buildFailureResult(cancelErr, sessionErrorCode(cancelErr), j, index, emitHuman)
+		}
 		return handleSessionCancellation(cancelErr, j, index, emitHuman)
 	}
 }
@@ -1111,6 +1137,45 @@ func streamSessionUpdates(session agent.Session, handler *sessionUpdateHandler) 
 		}
 	}
 	return nil
+}
+
+func resolveCompletedSession(
+	ctx context.Context,
+	timeout time.Duration,
+	execution *sessionExecution,
+	j *job,
+	index int,
+	emitHuman bool,
+	streamErrCh <-chan error,
+) jobAttemptResult {
+	streamErr := <-streamErrCh
+	if streamErr != nil {
+		if err := execution.handler.HandleCompletion(streamErr); err != nil {
+			execution.logger.Warn("failed to finalize ACP session handler after stream error", "error", err)
+		}
+		appendLinesToBuffer(j.errBuffer, []string{"ACP session error: " + streamErr.Error()})
+		return buildFailureResult(streamErr, -1, j, index, emitHuman)
+	}
+
+	sessionErr := execution.session.Err()
+	if sessionErr == nil && execution.handler != nil && !execution.handler.HasMeaningfulActivity() {
+		return buildEmptySessionResult(j, index, emitHuman)
+	}
+	completionErr := execution.handler.HandleCompletion(sessionErr)
+	if completionErr != nil {
+		execution.logger.Warn("failed to finalize ACP session handler", "error", completionErr)
+	}
+	if sessionErr == nil && completionErr != nil {
+		appendLinesToBuffer(j.errBuffer, []string{"ACP session error: " + completionErr.Error()})
+		return buildFailureResult(completionErr, sessionErrorCode(completionErr), j, index, emitHuman)
+	}
+	if sessionErr != nil && completionErr != nil && !errors.Is(completionErr, sessionErr) {
+		sessionErr = errors.Join(sessionErr, completionErr)
+	}
+	if sessionErr != nil {
+		appendLinesToBuffer(j.errBuffer, []string{"ACP session error: " + sessionErr.Error()})
+	}
+	return handleSessionCompletion(ctx, sessionErr, timeout, j, index, emitHuman)
 }
 
 func handleSessionCompletion(
@@ -1142,6 +1207,29 @@ func handleSessionCompletion(
 	return buildFailureResult(sessionErr, exitCode, j, index, emitHuman)
 }
 
+func buildEmptySessionResult(j *job, index int, emitHuman bool) jobAttemptResult {
+	err := errors.New("ACP session ended without meaningful updates")
+	appendLinesToBuffer(j.errBuffer, []string{"ACP session error: " + err.Error()})
+	appendLogLine(j.errLog, "ACP session error: "+err.Error())
+	fail := recordFailureWithContext(nil, j, nil, err, -1)
+	if emitHuman {
+		fmt.Fprintf(
+			os.Stderr,
+			"\n❌ Job %d (%s) failed with exit code %d: %v\n",
+			index+1,
+			strings.Join(j.codeFiles, ", "),
+			-1,
+			err,
+		)
+	}
+	return jobAttemptResult{
+		status:    attemptStatusFailure,
+		exitCode:  -1,
+		failure:   &fail,
+		retryable: true,
+	}
+}
+
 func isSessionTimeout(ctx context.Context, err error) bool {
 	return isActivityTimeout(err) ||
 		isActivityTimeout(context.Cause(ctx)) ||
@@ -1167,6 +1255,11 @@ func resolveTimeoutError(timeout time.Duration, errs ...error) error {
 		}
 	}
 	return &activityTimeoutError{timeout: timeout}
+}
+
+func isRequiredVerificationAbort(err error) bool {
+	var verifyErr *requiredVerificationAbortError
+	return errors.As(err, &verifyErr)
 }
 
 func handleSessionCancellation(
@@ -1271,6 +1364,13 @@ func retryableSetupFailure(err error) bool {
 }
 
 func sessionErrorCode(err error) int {
+	var verifyErr *requiredVerificationAbortError
+	if errors.As(err, &verifyErr) {
+		if verifyErr.Outcome.TimedOut {
+			return exitCodeTimeout
+		}
+		return verifyErr.Outcome.ExitCode
+	}
 	var sessionErr *agent.SessionError
 	if errors.As(err, &sessionErr) {
 		return sessionErr.Code

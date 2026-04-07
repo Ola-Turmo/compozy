@@ -22,6 +22,8 @@
 
 One CLI to replace scattered prompts, manual task tracking, and copy-paste review cycles. Compozy drives the full lifecycle of AI-assisted development: product ideation, technical specification, task breakdown with codebase-informed enrichment, concurrent execution across agents, and automated PR review remediation.
 
+Compozy is released under the MIT License. Release metadata, package metadata, and repository documentation intentionally align on the same license so downstream consumers do not need to reconcile conflicting terms.
+
 <div align="center">
   <img src="imgs/screenshot.png" alt="Compozy Agent Loop" width="100%">
 </div>
@@ -457,8 +459,8 @@ Provide exactly one prompt source: a positional prompt, `--prompt-file`, or `std
 | `--ide`                      | `codex`     | Runtime: `claude`, `codex`, `copilot`, `cursor-agent`, `droid`, `gemini`, `opencode`, `pi` |
 | `--model`                    | _(per IDE)_ | Model override                                                              |
 | `--prompt-file`              |             | Read prompt text from a file                                                |
-| `--format`                   | `text`      | Output contract: `text` or `json`                                           |
-| `--reasoning-effort`         | `medium`    | `low`, `medium`, `high`, `xhigh`                                            |
+| `--format`                   | `text`      | Output contract: `text`, `json`, or `raw-json`                              |
+| `--reasoning-effort`         | `medium`    | `low`, `medium`, `high`, `xhigh` (`pi` normalizes the default to `high`)    |
 | `--access-mode`              | `full`      | `default` or `full` runtime access policy                                   |
 | `--timeout`                  | `10m`       | Activity timeout per job                                                    |
 | `--max-retries`              | `0`         | Retry execution-stage ACP failures or timeouts N times                      |
@@ -487,7 +489,7 @@ When present, `.compozy/config.toml` can provide defaults for runtime flags such
 | `--tasks-dir`                |             | Path to tasks directory                                       |
 | `--ide`                      | `codex`     | Runtime: `claude`, `codex`, `copilot`, `cursor-agent`, `droid`, `gemini`, `opencode`, `pi` |
 | `--model`                    | _(per IDE)_ | Model override                                                |
-| `--reasoning-effort`         | `medium`    | `low`, `medium`, `high`, `xhigh`                              |
+| `--reasoning-effort`         | `medium`    | `low`, `medium`, `high`, `xhigh` (`pi` normalizes the default to `high`) |
 | `--access-mode`              | `full`      | `default` or `full` runtime access policy                     |
 | `--timeout`                  | `10m`       | Activity timeout per job                                      |
 | `--max-retries`              | `0`         | Retry execution-stage ACP failures or timeouts N times        |
@@ -540,7 +542,7 @@ defaults such as `--concurrent`, `--batch-size`, and `--include-resolved`.
 | `--batch-size`               | `1`         | Issues per batch                                              |
 | `--concurrent`               | `1`         | Parallel batches                                              |
 | `--include-resolved`         | `false`     | Re-process resolved issues                                    |
-| `--reasoning-effort`         | `medium`    | `low`, `medium`, `high`, `xhigh`                              |
+| `--reasoning-effort`         | `medium`    | `low`, `medium`, `high`, `xhigh` (`pi` normalizes the default to `high`) |
 | `--access-mode`              | `full`      | `default` or `full` runtime access policy                     |
 | `--timeout`                  | `10m`       | Activity timeout per job                                      |
 | `--max-retries`              | `0`         | Retry execution-stage ACP failures or timeouts N times        |

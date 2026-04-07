@@ -155,13 +155,29 @@ complexity: low
 		"`cy-workflow-memory`",
 		"`cy-execute-task`",
 		"`cy-final-verify`",
+		"Treat verification command exit codes and timeout signals as the source of truth.",
+		"Treat every `Required verification` block as an ordered checklist.",
+		"If any required verification command exits non-zero or times out, stop the sequence immediately.",
+		"Do not reinterpret a failing required verification command as unrelated, acceptable, or already satisfied.",
+		"## Tool Discipline",
+		"For ACP edit tools, obey the tool schema exactly.",
+		"Do not assume shell state persists between Bash calls.",
+		"anchor the edit with enough surrounding context to make the match unique.",
+		"Before inserting a new test or code block into an existing suite",
+		"After any large rewrite or shell-generated file change",
+		"provide both.",
 		"## Workflow Memory",
 		"Shared workflow memory: `/tmp/.compozy/tasks/demo/memory/MEMORY.md`",
 		"Current task memory: `/tmp/.compozy/tasks/demo/memory/task_1.md`",
+		"Treat workflow memory as advisory context, not fresh proof.",
+		"Never treat prior verification notes in workflow memory as current verification evidence.",
 		"## Task Files",
 		"Task file: `/tmp/.compozy/tasks/demo/task_1.md`",
 		"Master tasks file: `/tmp/.compozy/tasks/demo/_tasks.md`",
 		"Automatic commits are disabled for this run (`--auto-commit=false`).",
+		"If any required verification command fails or times out, do not mark the task complete",
+		"A partial prefix of the required verification list is still incomplete verification.",
+		"If the task specification separately requires a push, only push after the latest required verification commands succeed",
 	}
 	for _, snippet := range requiredSnippets {
 		if !strings.Contains(promptText, snippet) {
@@ -275,6 +291,8 @@ func TestBuildSystemPromptAddendumIncludesWorkflowMemoryOnlyForPRDTasks(t *testi
 		"`cy-workflow-memory`",
 		"/tmp/.compozy/tasks/demo/memory/MEMORY.md",
 		"/tmp/.compozy/tasks/demo/memory/task_1.md",
+		"Treat workflow memory as advisory context, not fresh proof.",
+		"Never treat prior verification notes in workflow memory as current verification evidence.",
 		"compact current task memory first",
 	}
 	for _, snippet := range requiredSnippets {

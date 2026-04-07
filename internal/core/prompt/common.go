@@ -352,6 +352,8 @@ func ExtractLegacyReviewBody(content string) (string, error) {
 	return strings.TrimLeft(strings.Join(body, "\n"), "\n"), nil
 }
 
+const reviewStatusResolved = "resolved"
+
 func ParseReviewStatus(content string) (string, error) {
 	ctx, err := ParseReviewContext(content)
 	if err != nil {
@@ -365,7 +367,7 @@ func IsReviewResolved(content string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	return status == "resolved", nil
+	return status == reviewStatusResolved, nil
 }
 
 func sortCodeFiles(batchGroups map[string][]model.IssueEntry) []string {

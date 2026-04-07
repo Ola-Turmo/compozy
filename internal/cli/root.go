@@ -13,6 +13,7 @@ import (
 	"time"
 
 	core "github.com/compozy/compozy/internal/core"
+	"github.com/compozy/compozy/internal/core/model"
 	coreRun "github.com/compozy/compozy/internal/core/run"
 	"github.com/compozy/compozy/internal/core/tasks"
 	"github.com/compozy/compozy/internal/core/workspace"
@@ -380,7 +381,7 @@ func addCommonFlags(cmd *cobra.Command, state *commandState, opts commonFlagOpti
 		"model",
 		"",
 		"Model to use (per-IDE defaults: codex/droid=gpt-5.4, claude=opus, copilot=claude-sonnet-4.6, "+
-			"cursor-agent=composer-1, opencode/pi=anthropic/claude-opus-4-6, gemini=gemini-2.5-pro)",
+			"cursor-agent=composer-1, opencode=anthropic/claude-opus-4-6, pi=minimax/MiniMax-M2.7, gemini=gemini-2.5-pro)",
 	)
 	cmd.Flags().StringSliceVar(
 		&state.addDirs,
@@ -399,7 +400,8 @@ func addCommonFlags(cmd *cobra.Command, state *commandState, opts commonFlagOpti
 		&state.reasoningEffort,
 		"reasoning-effort",
 		"medium",
-		"Reasoning effort for runtimes that support bootstrap reasoning flags, such as droid (low, medium, high, xhigh)",
+		"Reasoning effort for runtimes that support ACP or bootstrap reasoning controls; "+
+			"pi normalizes the default to high (low, medium, high, xhigh)",
 	)
 	cmd.Flags().StringVar(
 		&state.accessMode,
@@ -694,6 +696,11 @@ func (s *commandState) buildConfig() (core.Config, error) {
 		timeoutDuration = parsed
 	}
 
+	reasoningEffort := s.reasoningEffort
+	if strings.TrimSpace(s.ide) == string(core.IDEPi) && (reasoningEffort == "" || reasoningEffort == "medium") {
+		reasoningEffort = model.DefaultReasoningEffort(string(core.IDEPi))
+	}
+
 	return core.Config{
 		WorkspaceRoot:          s.workspaceRoot,
 		Name:                   s.name,
@@ -710,7 +717,7 @@ func (s *commandState) buildConfig() (core.Config, error) {
 		Model:                  s.model,
 		AddDirs:                core.NormalizeAddDirs(s.addDirs),
 		TailLines:              s.tailLines,
-		ReasoningEffort:        s.reasoningEffort,
+		ReasoningEffort:        reasoningEffort,
 		AccessMode:             s.accessMode,
 		Mode:                   s.mode,
 		OutputFormat:           core.OutputFormat(s.outputFormat),

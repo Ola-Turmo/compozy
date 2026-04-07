@@ -261,6 +261,7 @@ func TestValidateRuntimeConfigAcceptsSupportedIDEs(t *testing.T) {
 		model.IDEOpenCode,
 		model.IDEPi,
 		model.IDEGemini,
+		model.IDECopilot,
 	}
 
 	for _, ide := range validIDEs {
@@ -698,6 +699,29 @@ func TestDriverCatalogExposesCanonicalCommandsAndFallbacks(t *testing.T) {
 				tc.wantSupportsAddDirs,
 			)
 		}
+	}
+}
+
+func TestDriverCatalogEntryForIDEIncludesCopilot(t *testing.T) {
+	t.Parallel()
+
+	entry, err := DriverCatalogEntryForIDE(model.IDECopilot)
+	if err != nil {
+		t.Fatalf("driver catalog entry for copilot: %v", err)
+	}
+
+	wantCommand := []string{"copilot", "--acp"}
+	if !slices.Equal(entry.CanonicalCommand, wantCommand) {
+		t.Fatalf("unexpected canonical command: got %v want %v", entry.CanonicalCommand, wantCommand)
+	}
+	if got := entry.DisplayName; got != "Copilot CLI" {
+		t.Fatalf("unexpected display name: %q", got)
+	}
+	if entry.SupportsAddDirs {
+		t.Fatalf("expected copilot to reject add-dir support")
+	}
+	if len(entry.FallbackLaunchers) != 1 {
+		t.Fatalf("expected one fallback launcher, got %d", len(entry.FallbackLaunchers))
 	}
 }
 

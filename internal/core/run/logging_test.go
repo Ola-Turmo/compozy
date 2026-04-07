@@ -320,6 +320,48 @@ func TestSessionUpdateHandlerDoesNotBlockWhenUIChannelIsFull(t *testing.T) {
 	}
 }
 
+func TestSessionUpdateHandlerDropsUpdatesAfterUIChannelCloses(t *testing.T) {
+	t.Parallel()
+
+	uiCh := make(chan uiMsg)
+	close(uiCh)
+
+	var out bytes.Buffer
+	var err bytes.Buffer
+	var aggregate model.Usage
+	var aggregateMu sync.Mutex
+	handler := newSessionUpdateHandler(
+		0,
+		model.IDECodex,
+		"sess-closed",
+		nil,
+		&out,
+		&err,
+		uiCh,
+		nil,
+		&aggregate,
+		&aggregateMu,
+		nil,
+	)
+
+	textBlock := mustContentBlockLoggingTest(t, model.TextBlock{Text: "closed ui channel"})
+	if handleErr := handler.HandleUpdate(model.SessionUpdate{
+		Kind:   model.UpdateKindAgentMessageChunk,
+		Blocks: []model.ContentBlock{textBlock},
+		Usage:  model.Usage{InputTokens: 2, OutputTokens: 3, TotalTokens: 5},
+		Status: model.StatusRunning,
+	}); handleErr != nil {
+		t.Fatalf("handle update: %v", handleErr)
+	}
+
+	if got := out.String(); !strings.Contains(got, "closed ui channel") {
+		t.Fatalf("expected stdout log to contain text block, got %q", got)
+	}
+	if got := aggregate.TotalTokens; got != 5 {
+		t.Fatalf("expected aggregate usage update despite closed ui channel, got %#v", aggregate)
+	}
+}
+
 func TestSessionUpdateHandlerCompletionSignalsDone(t *testing.T) {
 	t.Parallel()
 
@@ -417,6 +459,426 @@ func TestSessionUpdateHandlerCompletionWriteFailureStillSignalsDone(t *testing.T
 
 	if got := handler.Err(); got == nil || !strings.Contains(got.Error(), "boom") {
 		t.Fatalf("expected original completion error to be preserved, got %v", got)
+	}
+}
+
+func TestParseRequiredVerificationCommands(t *testing.T) {
+	t.Parallel()
+
+	prompt := strings.Join([]string{
+		"Task Specification",
+		"Required verification:",
+		"```bash",
+		"cd /repo && pnpm -r typecheck",
+		"cd /repo && pnpm test:run",
+		"```",
+	}, "\n")
+
+	got := parseRequiredVerificationCommands(prompt)
+	want := []string{
+		"cd /repo && pnpm -r typecheck",
+		"cd /repo && pnpm test:run",
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("unexpected commands: got %v want %v", got, want)
+	}
+}
+
+func TestNormalizeVerificationCommandStripsExitCaptureWrapper(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		command string
+	}{
+		{name: "tight wrapper", command: `cd /repo && pnpm -r typecheck 2>&1; echo "EXIT:$?"`},
+		{name: "spaced wrapper", command: `cd /repo && pnpm -r typecheck 2>&1; echo "EXIT: $?"`},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := normalizeVerificationCommand(tc.command)
+			want := `cd /repo && pnpm -r typecheck`
+			if got != want {
+				t.Fatalf("unexpected normalized command: got %q want %q", got, want)
+			}
+		})
+	}
+}
+
+func TestNormalizeVerificationCommandStripsPlainStderrCapture(t *testing.T) {
+	t.Parallel()
+
+	got := normalizeVerificationCommand(`cd /repo && pnpm test:run 2>&1`)
+	want := `cd /repo && pnpm test:run`
+	if got != want {
+		t.Fatalf("unexpected normalized command: got %q want %q", got, want)
+	}
+}
+
+func TestParseCommandExitCodeRecognizesPiBashFailureFormats(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		content string
+		want    int
+	}{
+		{name: "explicit exit marker", content: "tests failed\nEXIT: 1", want: 1},
+		{name: "plain command exited", content: "Command exited with code 1", want: 1},
+		{
+			name:    "ansi pnpm lifecycle",
+			content: "\x1b[41m\x1b[30mELIFECYCLE\x1b[39m\x1b[49m \x1b[31mCommand failed with exit code 1.\x1b[39m",
+			want:    1,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, ok := parseCommandExitCode(tc.content)
+			if !ok {
+				t.Fatal("expected exit code to be parsed")
+			}
+			if got != tc.want {
+				t.Fatalf("unexpected exit code: got %d want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestParseCommandOutcomeRecognizesTimeout(t *testing.T) {
+	t.Parallel()
+
+	outcome, ok := parseCommandOutcome("Command timed out after 120 seconds")
+	if !ok {
+		t.Fatal("expected timeout outcome to be parsed")
+	}
+	if !outcome.TimedOut || outcome.ExitCode != -1 {
+		t.Fatalf("unexpected timeout outcome: %#v", outcome)
+	}
+}
+
+func TestSessionUpdateHandlerRequiredVerificationCancelsOnTimeout(t *testing.T) {
+	t.Parallel()
+
+	handler := newSessionUpdateHandler(
+		0,
+		model.IDECodex,
+		"sess-verify-timeout",
+		nil,
+		io.Discard,
+		io.Discard,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+	)
+	handler.ConfigureRequiredVerification(strings.Join([]string{
+		"Required verification:",
+		"```bash",
+		"cd /repo && pnpm -r typecheck",
+		"```",
+	}, "\n"))
+
+	cancelCh := make(chan error, 1)
+	handler.SetVerificationFailureCallback(func(err error) {
+		cancelCh <- err
+	})
+
+	update := model.SessionUpdate{
+		Kind: model.UpdateKindToolCallUpdated,
+		Blocks: []model.ContentBlock{
+			mustContentBlockLoggingTest(
+				t,
+				model.ToolUseBlock{
+					ID:    "tool-1",
+					Name:  "Bash",
+					Input: []byte(`{"command":"cd /repo && pnpm -r typecheck 2>&1; echo \"EXIT: $?\""}`),
+				},
+			),
+			mustContentBlockLoggingTest(
+				t,
+				model.ToolResultBlock{
+					ToolUseID: "tool-1",
+					Content:   "Command timed out after 120 seconds",
+				},
+			),
+		},
+		Status: model.StatusRunning,
+	}
+	if err := handler.HandleUpdate(update); err == nil ||
+		!strings.Contains(err.Error(), "required verification timed out: cd /repo && pnpm -r typecheck") {
+		t.Fatalf("expected verification timeout error, got %v", err)
+	}
+
+	select {
+	case err := <-cancelCh:
+		if !strings.Contains(err.Error(), "required verification timed out: cd /repo && pnpm -r typecheck") {
+			t.Fatalf("unexpected cancel error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for verification timeout cancellation")
+	}
+}
+func TestSessionUpdateHandlerRequiredVerificationHandlesOutOfOrderToolUpdates(t *testing.T) {
+	t.Parallel()
+
+	var errBuf bytes.Buffer
+	handler := newSessionUpdateHandler(
+		0,
+		model.IDECodex,
+		"sess-verify-reordered",
+		nil,
+		io.Discard,
+		&errBuf,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+	)
+	handler.ConfigureRequiredVerification(strings.Join([]string{
+		"Required verification:",
+		"```bash",
+		"cd /repo && pnpm test:run",
+		"```",
+	}, "\n"))
+
+	updates := []model.SessionUpdate{
+		{
+			Kind: model.UpdateKindToolCallUpdated,
+			Blocks: []model.ContentBlock{
+				mustContentBlockLoggingTest(t, model.ToolResultBlock{
+					ToolUseID: "tool-1",
+					Content:   "tests failed\nEXIT: 1",
+				}),
+			},
+			Status: model.StatusRunning,
+		},
+		{
+			Kind: model.UpdateKindToolCallStarted,
+			Blocks: []model.ContentBlock{
+				mustContentBlockLoggingTest(t, model.ToolUseBlock{
+					ID:    "tool-1",
+					Name:  "Bash",
+					Input: []byte(`{"command":"cd /repo && pnpm test:run"}`),
+				}),
+			},
+			Status: model.StatusRunning,
+		},
+	}
+	for _, update := range updates {
+		if err := handler.HandleUpdate(update); err != nil {
+			t.Fatalf("handle update: %v", err)
+		}
+	}
+
+	completionErr := handler.HandleCompletion(nil)
+	if completionErr == nil || !strings.Contains(completionErr.Error(), "required verification failed") {
+		t.Fatalf("expected ordered verification failure, got %v", completionErr)
+	}
+	if strings.Contains(completionErr.Error(), "missing required verification") {
+		t.Fatalf("expected exit-code failure instead of missing verification, got %v", completionErr)
+	}
+	if !strings.Contains(errBuf.String(), "required verification failed") {
+		t.Fatalf("expected stderr log to contain verification failure, got %q", errBuf.String())
+	}
+}
+
+func TestSessionUpdateHandlerRequiredVerificationCancelsOnFirstFailure(t *testing.T) {
+	t.Parallel()
+
+	handler := newSessionUpdateHandler(
+		0,
+		model.IDECodex,
+		"sess-verify-cancel",
+		nil,
+		io.Discard,
+		io.Discard,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+	)
+	handler.ConfigureRequiredVerification(strings.Join([]string{
+		"Required verification:",
+		"```bash",
+		"cd /repo && pnpm test:run",
+		"cd /repo && pnpm build",
+		"```",
+	}, "\n"))
+
+	cancelCh := make(chan error, 1)
+	handler.SetVerificationFailureCallback(func(err error) {
+		cancelCh <- err
+	})
+
+	update := model.SessionUpdate{
+		Kind: model.UpdateKindToolCallUpdated,
+		Blocks: []model.ContentBlock{
+			mustContentBlockLoggingTest(
+				t,
+				model.ToolUseBlock{
+					ID:    "tool-1",
+					Name:  "Bash",
+					Input: []byte(`{"command":"cd /repo && pnpm test:run 2>&1"}`),
+				},
+			),
+			mustContentBlockLoggingTest(
+				t,
+				model.ToolResultBlock{
+					ToolUseID: "tool-1",
+					Content:   "\x1b[41m\x1b[30mELIFECYCLE\x1b[39m\x1b[49m \x1b[31mCommand failed with exit code 1.\x1b[39m\nCommand exited with code 1",
+				},
+			),
+		},
+		Status: model.StatusRunning,
+	}
+	if err := handler.HandleUpdate(update); err == nil ||
+		!strings.Contains(err.Error(), "required verification failed: cd /repo && pnpm test:run (exit 1)") {
+		t.Fatalf("expected verification failure error, got %v", err)
+	}
+
+	select {
+	case err := <-cancelCh:
+		if !strings.Contains(err.Error(), "required verification failed: cd /repo && pnpm test:run (exit 1)") {
+			t.Fatalf("unexpected cancel error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for verification cancellation")
+	}
+}
+func TestSessionUpdateHandlerRequiredVerificationFailsCompletion(t *testing.T) {
+	t.Parallel()
+
+	var errBuf bytes.Buffer
+	handler := newSessionUpdateHandler(
+		0,
+		model.IDECodex,
+		"sess-verify-fail",
+		nil,
+		io.Discard,
+		&errBuf,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+	)
+	handler.ConfigureRequiredVerification(strings.Join([]string{
+		"Required verification:",
+		"```bash",
+		"cd /repo && pnpm test:run",
+		"cd /repo && pnpm build",
+		"```",
+	}, "\n"))
+
+	update := model.SessionUpdate{
+		Kind: model.UpdateKindToolCallUpdated,
+		Blocks: []model.ContentBlock{
+			mustContentBlockLoggingTest(t, model.ToolUseBlock{
+				ID:    "tool-1",
+				Name:  "Bash",
+				Input: []byte(`{"command":"cd /repo && pnpm test:run 2>&1; echo \"EXIT:$?\""}`),
+			}),
+			mustContentBlockLoggingTest(t, model.ToolResultBlock{
+				ToolUseID: "tool-1",
+				Content:   "tests failed\nEXIT: 1",
+			}),
+		},
+		Status: model.StatusRunning,
+	}
+	if err := handler.HandleUpdate(update); err != nil {
+		t.Fatalf("handle update: %v", err)
+	}
+
+	completionErr := handler.HandleCompletion(nil)
+	if completionErr == nil || !strings.Contains(completionErr.Error(), "required verification failed") ||
+		!strings.Contains(completionErr.Error(), "missing required verification") {
+		t.Fatalf("expected combined verification error, got %v", completionErr)
+	}
+	if got := handler.Err(); got == nil || !strings.Contains(got.Error(), "required verification failed") {
+		t.Fatalf("expected handler error to capture verification failure, got %v", got)
+	}
+	if !strings.Contains(errBuf.String(), "ACP session error: required verification failed") {
+		t.Fatalf("expected stderr log to contain verification failure, got %q", errBuf.String())
+	}
+}
+
+func TestSessionUpdateHandlerRequiredVerificationAllowsCleanCompletion(t *testing.T) {
+	t.Parallel()
+
+	handler := newSessionUpdateHandler(
+		0,
+		model.IDECodex,
+		"sess-verify-pass",
+		nil,
+		io.Discard,
+		io.Discard,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+	)
+	handler.ConfigureRequiredVerification(strings.Join([]string{
+		"Required verification:",
+		"```bash",
+		"cd /repo && pnpm test:run",
+		"cd /repo && pnpm build",
+		"```",
+	}, "\n"))
+
+	updates := []model.SessionUpdate{
+		{
+			Kind: model.UpdateKindToolCallUpdated,
+			Blocks: []model.ContentBlock{
+				mustContentBlockLoggingTest(
+					t,
+					model.ToolUseBlock{
+						ID:    "tool-1",
+						Name:  "Bash",
+						Input: []byte(`{"command":"cd /repo && pnpm test:run"}`),
+					},
+				),
+				mustContentBlockLoggingTest(t, model.ToolResultBlock{ToolUseID: "tool-1", Content: "ok\nEXIT: 0"}),
+			},
+			Status: model.StatusRunning,
+		},
+		{
+			Kind: model.UpdateKindToolCallUpdated,
+			Blocks: []model.ContentBlock{
+				mustContentBlockLoggingTest(
+					t,
+					model.ToolUseBlock{
+						ID:    "tool-2",
+						Name:  "Bash",
+						Input: []byte(`{"command":"cd /repo && pnpm build 2>&1; echo \"EXIT:$?\""}`),
+					},
+				),
+				mustContentBlockLoggingTest(
+					t,
+					model.ToolResultBlock{ToolUseID: "tool-2", Content: "build ok\nEXIT: 0"},
+				),
+			},
+			Status: model.StatusRunning,
+		},
+	}
+	for _, update := range updates {
+		if err := handler.HandleUpdate(update); err != nil {
+			t.Fatalf("handle update: %v", err)
+		}
+	}
+
+	if err := handler.HandleCompletion(nil); err != nil {
+		t.Fatalf("expected clean completion, got %v", err)
+	}
+	if got := handler.Err(); got != nil {
+		t.Fatalf("expected nil handler error, got %v", got)
 	}
 }
 

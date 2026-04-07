@@ -46,6 +46,17 @@ func TestRuntimeConfigApplyDefaults(t *testing.T) {
 			t.Fatalf("unexpected retry multiplier default: %f", cfg.RetryBackoffMultiplier)
 		}
 	})
+
+	t.Run("Should default pi reasoning effort to high", func(t *testing.T) {
+		t.Parallel()
+
+		cfg := &model.RuntimeConfig{IDE: model.IDEPi}
+		cfg.ApplyDefaults()
+
+		if cfg.ReasoningEffort != "high" {
+			t.Fatalf("unexpected pi reasoning default: %q", cfg.ReasoningEffort)
+		}
+	})
 }
 
 func TestPathHelpers(t *testing.T) {

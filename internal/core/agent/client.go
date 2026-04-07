@@ -224,7 +224,7 @@ func (c *clientImpl) CreateSession(ctx context.Context, req SessionRequest) (Ses
 			return nil, wrapSessionSetupError(SessionSetupStageSetModel, wrapACPError(err))
 		}
 	}
-	if modeID := c.spec.sessionModeForAccess(c.cfg.AccessMode); modeID != "" {
+	if modeID := c.spec.sessionModeID(c.cfg.AccessMode, c.cfg.ReasoningEffort); modeID != "" {
 		if _, err := c.conn.SetSessionMode(ctx, acp.SetSessionModeRequest{
 			SessionId: sessionResp.SessionId,
 			ModeId:    acp.SessionModeId(modeID),

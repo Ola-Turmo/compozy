@@ -85,9 +85,6 @@ func (m *sessionViewModel) apply(update model.SessionUpdate) bool {
 	if m.applyKind(update) {
 		changed = true
 	}
-	if update.Status == model.StatusFailed && m.appendStatusNotice("Session reported failed status") {
-		changed = true
-	}
 	return changed
 }
 
@@ -218,19 +215,27 @@ func (m *sessionViewModel) upsertToolCall(
 	}
 
 	if !started {
-		placeholder, err := missingToolCallBlocks(toolCallID)
-		if err == nil {
-			m.entries = append(m.entries, sessionViewEntry{
-				ID:            nextEntryID(transcriptEntryToolCall, len(m.entries)),
-				Kind:          transcriptEntryToolCall,
-				ToolCallID:    toolCallID,
-				ToolCallState: model.ToolCallStateFailed,
-				Blocks:        placeholder,
-			})
-			return true
-		}
+		return m.appendLateToolCall(toolCallID, state, blocks)
 	}
 
+	if len(blocks) == 0 {
+		return false
+	}
+	m.entries = append(m.entries, sessionViewEntry{
+		ID:            nextEntryID(transcriptEntryToolCall, len(m.entries)),
+		Kind:          transcriptEntryToolCall,
+		ToolCallID:    toolCallID,
+		ToolCallState: state,
+		Blocks:        cloneContentBlocks(blocks),
+	})
+	return true
+}
+
+func (m *sessionViewModel) appendLateToolCall(
+	toolCallID string,
+	state model.ToolCallState,
+	blocks []model.ContentBlock,
+) bool {
 	if len(blocks) == 0 {
 		return false
 	}
@@ -253,28 +258,6 @@ func (m *sessionViewModel) appendRuntimeNotice(blocks []model.ContentBlock) bool
 		ID:     fmt.Sprintf("runtime-%d", m.runtimeNoticeN),
 		Kind:   transcriptEntryRuntimeNotice,
 		Blocks: cloneContentBlocks(blocks),
-	})
-	return true
-}
-
-func (m *sessionViewModel) appendStatusNotice(text string) bool {
-	block, err := model.NewContentBlock(model.TextBlock{Text: text})
-	if err != nil {
-		return false
-	}
-	if len(m.entries) > 0 {
-		last := &m.entries[len(m.entries)-1]
-		if last.Kind == transcriptEntryRuntimeNotice && len(last.Blocks) == 1 {
-			if existing, blockErr := last.Blocks[0].AsText(); blockErr == nil && existing.Text == text {
-				return false
-			}
-		}
-	}
-	m.runtimeNoticeN++
-	m.entries = append(m.entries, sessionViewEntry{
-		ID:     fmt.Sprintf("runtime-%d", m.runtimeNoticeN),
-		Kind:   transcriptEntryRuntimeNotice,
-		Blocks: []model.ContentBlock{block},
 	})
 	return true
 }
@@ -564,26 +547,6 @@ func copyJSONPayload(payload json.RawMessage) json.RawMessage {
 		return nil
 	}
 	return append(json.RawMessage(nil), payload...)
-}
-
-func missingToolCallBlocks(toolCallID string) ([]model.ContentBlock, error) {
-	header, err := model.NewContentBlock(model.ToolUseBlock{
-		ID:    toolCallID,
-		Name:  toolNameGeneric,
-		Title: "Tool call not found",
-	})
-	if err != nil {
-		return nil, fmt.Errorf("creating placeholder blocks: %w", err)
-	}
-	result, err := model.NewContentBlock(model.ToolResultBlock{
-		ToolUseID: toolCallID,
-		Content:   "Tool call not found",
-		IsError:   true,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("creating placeholder blocks: %w", err)
-	}
-	return []model.ContentBlock{header, result}, nil
 }
 
 func mergeTextContentBlocks(existing, incoming model.ContentBlock) (model.ContentBlock, bool) {

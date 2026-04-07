@@ -327,19 +327,19 @@ func publishExecFinish(useUI bool, uiCh chan uiMsg, success bool, exitCode int) 
 	if !useUI || uiCh == nil {
 		return
 	}
-	uiCh <- jobFinishedMsg{Index: 0, Success: success, ExitCode: exitCode}
+	sendUIUpdateNonBlocking(uiCh, jobFinishedMsg{Index: 0, Success: success, ExitCode: exitCode})
 }
 
 func publishExecRetry(useUI bool, uiCh chan uiMsg, attempt int, maxAttempts int, err error) {
 	if !useUI || uiCh == nil || err == nil {
 		return
 	}
-	uiCh <- jobRetryMsg{
+	sendUIUpdateNonBlocking(uiCh, jobRetryMsg{
 		Index:       0,
 		Attempt:     attempt,
 		MaxAttempts: maxAttempts,
 		Reason:      err.Error(),
-	}
+	})
 }
 
 func shouldRetryExecAttempt(err error, attempt int, maxRetries int, j *job) bool {
@@ -385,6 +385,7 @@ func runSingleExecAttempt(
 		nil,
 		nil,
 		activity,
+		cancel,
 		runtimeLoggerFor(cfg, useUI),
 		nil,
 	)

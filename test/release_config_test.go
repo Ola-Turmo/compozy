@@ -155,6 +155,38 @@ func TestSetupReleaseActionUsesSupportedCosignVersionCommand(t *testing.T) {
 	}
 }
 
+func TestGoReleaserConfigLicenseMatchesRepositoryLicense(t *testing.T) {
+	t.Parallel()
+
+	licenseContent, err := os.ReadFile(filepath.Join(repoRoot(t), "LICENSE"))
+	if err != nil {
+		t.Fatalf("read license: %v", err)
+	}
+	if !strings.Contains(string(licenseContent), "MIT License") {
+		t.Fatal("expected repository license file to remain MIT")
+	}
+
+	content, err := os.ReadFile(filepath.Join(repoRoot(t), ".goreleaser.yml"))
+	if err != nil {
+		t.Fatalf("read goreleaser config: %v", err)
+	}
+	text := string(content)
+
+	expectedSnippets := []string{
+		`license: "MIT"`,
+		`license: MIT`,
+	}
+	for _, expected := range expectedSnippets {
+		if !strings.Contains(text, expected) {
+			t.Fatalf("expected goreleaser config to contain %q", expected)
+		}
+	}
+
+	if strings.Contains(text, "BSL-1.1") {
+		t.Fatal("expected goreleaser config to avoid conflicting BSL-1.1 license declarations")
+	}
+}
+
 func TestGoReleaserConfigKeepsHomebrewCaskArchivesUnwrapped(t *testing.T) {
 	t.Parallel()
 

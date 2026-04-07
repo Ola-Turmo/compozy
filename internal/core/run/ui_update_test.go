@@ -70,6 +70,21 @@ func TestHandleKeyQuitsOnceRunCompletes(t *testing.T) {
 	}
 }
 
+func TestDrainMsgQuitsOnceRunCompletes(t *testing.T) {
+	t.Parallel()
+
+	m := newTestUIModelWithSnapshot(t, tea.WindowSizeMsg{Width: 120, Height: 30})
+	m.handleJobFinished(jobFinishedMsg{Index: 0, Success: true})
+
+	_, cmd := m.Update(drainMsg{})
+	if cmd == nil {
+		t.Fatal("expected drain after completion to return a quit command")
+	}
+	if _, ok := cmd().(tea.QuitMsg); !ok {
+		t.Fatalf("expected drain after completion to quit, got %T", cmd())
+	}
+}
+
 func TestHandleShutdownStatusUpdatesCountdownState(t *testing.T) {
 	t.Parallel()
 

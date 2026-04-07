@@ -1,10 +1,12 @@
 package run
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
 	"os"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -27,12 +29,49 @@ type sessionUpdateHandler struct {
 	aggregateMu    *sync.Mutex
 	activity       *activityMonitor
 
-	mu          sync.Mutex
-	err         error
-	blockCounts map[model.ContentBlockType]int
-	sessionView *sessionViewModel
-	done        chan struct{}
-	doneOnce    sync.Once
+	mu                   sync.Mutex
+	err                  error
+	blockCounts          map[model.ContentBlockType]int
+	updateCount          int
+	sessionView          *sessionViewModel
+	toolUses             map[string]trackedToolUse
+	pendingToolResults   map[string]requiredVerificationOutcome
+	verifyCmds           map[string]*requiredVerificationState
+	failVerification     func(error)
+	failVerificationOnce sync.Once
+	done                 chan struct{}
+	doneOnce             sync.Once
+}
+
+type trackedToolUse struct {
+	Name    string
+	Command string
+}
+
+type requiredVerificationState struct {
+	Command string
+	Seen    bool
+	Outcome requiredVerificationOutcome
+}
+
+type requiredVerificationOutcome struct {
+	ExitCode int
+	TimedOut bool
+}
+
+type requiredVerificationAbortError struct {
+	Command string
+	Outcome requiredVerificationOutcome
+}
+
+func (e *requiredVerificationAbortError) Error() string {
+	if e == nil {
+		return "required verification failed"
+	}
+	if e.Outcome.TimedOut {
+		return fmt.Sprintf("required verification timed out: %s", e.Command)
+	}
+	return fmt.Sprintf("required verification failed: %s (exit %d)", e.Command, e.Outcome.ExitCode)
 }
 
 func newSessionUpdateHandler(
@@ -52,26 +91,34 @@ func newSessionUpdateHandler(
 		logger = silentLogger()
 	}
 	return &sessionUpdateHandler{
-		index:          index,
-		agentID:        agentID,
-		sessionID:      sessionID,
-		logger:         logger,
-		startedAt:      time.Now(),
-		outWriter:      outWriter,
-		errWriter:      errWriter,
-		uiCh:           uiCh,
-		jobUsage:       jobUsage,
-		aggregateUsage: aggregateUsage,
-		aggregateMu:    aggregateMu,
-		activity:       activity,
-		blockCounts:    make(map[model.ContentBlockType]int),
-		sessionView:    newSessionViewModel(),
-		done:           make(chan struct{}),
+		index:              index,
+		agentID:            agentID,
+		sessionID:          sessionID,
+		logger:             logger,
+		startedAt:          time.Now(),
+		outWriter:          outWriter,
+		errWriter:          errWriter,
+		uiCh:               uiCh,
+		jobUsage:           jobUsage,
+		aggregateUsage:     aggregateUsage,
+		aggregateMu:        aggregateMu,
+		activity:           activity,
+		blockCounts:        make(map[model.ContentBlockType]int),
+		sessionView:        newSessionViewModel(),
+		toolUses:           make(map[string]trackedToolUse),
+		pendingToolResults: make(map[string]requiredVerificationOutcome),
+		done:               make(chan struct{}),
 	}
 }
 
 func (h *sessionUpdateHandler) Done() <-chan struct{} {
 	return h.done
+}
+
+func (h *sessionUpdateHandler) SetVerificationFailureCallback(callback func(error)) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.failVerification = callback
 }
 
 func (h *sessionUpdateHandler) Err() error {
@@ -82,48 +129,17 @@ func (h *sessionUpdateHandler) Err() error {
 
 func (h *sessionUpdateHandler) HandleUpdate(update model.SessionUpdate) error {
 	h.recordActivity()
+	if isMeaningfulSessionUpdate(update) {
+		h.recordMeaningfulUpdate()
+	}
+	verificationErr := h.recordVerificationState(update.Blocks)
 
-	if len(update.Blocks) > 0 {
-		outLines, errLines := renderContentBlocks(update.Blocks)
-		if err := writeRenderedLines(h.outWriter, outLines); err != nil {
-			return fmt.Errorf("write ACP session output: %w", err)
-		}
-		if err := writeRenderedLines(h.errWriter, errLines); err != nil {
-			return fmt.Errorf("write ACP session stderr: %w", err)
-		}
-		h.recordBlockCounts(update.Blocks)
+	if err := h.writeRenderedBlocks(update.Blocks); err != nil {
+		return err
 	}
 
-	var (
-		snapshot SessionViewSnapshot
-		changed  bool
-	)
-	h.mu.Lock()
-	snapshot, changed = h.sessionView.Apply(update)
-	h.mu.Unlock()
-	if h.uiCh != nil && changed {
-		select {
-		case h.uiCh <- jobUpdateMsg{Index: h.index, Snapshot: snapshot}:
-		default:
-		}
-	}
-
-	if hasUsage(update.Usage) {
-		if h.jobUsage != nil {
-			h.jobUsage.Add(update.Usage)
-		}
-		if h.uiCh != nil {
-			select {
-			case h.uiCh <- usageUpdateMsg{Index: h.index, Usage: update.Usage}:
-			default:
-			}
-		}
-		if h.aggregateUsage != nil && h.aggregateMu != nil {
-			h.aggregateMu.Lock()
-			h.aggregateUsage.Add(update.Usage)
-			h.aggregateMu.Unlock()
-		}
-	}
+	h.emitSnapshotUpdate(update)
+	h.recordUsage(update.Usage)
 
 	h.logger.Info(
 		"acp session update",
@@ -145,6 +161,10 @@ func (h *sessionUpdateHandler) HandleUpdate(update model.SessionUpdate) error {
 		time.Since(h.startedAt),
 	)
 
+	if verificationErr != nil {
+		return verificationErr
+	}
+
 	switch update.Status {
 	case model.StatusCompleted:
 		h.markDone(nil, false)
@@ -153,6 +173,69 @@ func (h *sessionUpdateHandler) HandleUpdate(update model.SessionUpdate) error {
 	}
 
 	return nil
+}
+
+func (h *sessionUpdateHandler) writeRenderedBlocks(blocks []model.ContentBlock) error {
+	if len(blocks) == 0 {
+		return nil
+	}
+	outLines, errLines := renderContentBlocks(blocks)
+	if err := writeRenderedLines(h.outWriter, outLines); err != nil {
+		return fmt.Errorf("write ACP session output: %w", err)
+	}
+	if err := writeRenderedLines(h.errWriter, errLines); err != nil {
+		return fmt.Errorf("write ACP session stderr: %w", err)
+	}
+	h.recordBlockCounts(blocks)
+	return nil
+}
+
+func (h *sessionUpdateHandler) emitSnapshotUpdate(update model.SessionUpdate) {
+	var (
+		snapshot SessionViewSnapshot
+		changed  bool
+	)
+	h.mu.Lock()
+	snapshot, changed = h.sessionView.Apply(update)
+	h.mu.Unlock()
+	if h.uiCh != nil && changed {
+		h.trySendUI(jobUpdateMsg{Index: h.index, Snapshot: snapshot})
+	}
+}
+
+func (h *sessionUpdateHandler) recordUsage(usage model.Usage) {
+	if !hasUsage(usage) {
+		return
+	}
+	if h.jobUsage != nil {
+		h.jobUsage.Add(usage)
+	}
+	if h.uiCh != nil {
+		h.trySendUI(usageUpdateMsg{Index: h.index, Usage: usage})
+	}
+	if h.aggregateUsage != nil && h.aggregateMu != nil {
+		h.aggregateMu.Lock()
+		h.aggregateUsage.Add(usage)
+		h.aggregateMu.Unlock()
+	}
+}
+
+func (h *sessionUpdateHandler) trySendUI(msg uiMsg) {
+	defer func() {
+		if r := recover(); r != nil {
+			h.logger.Warn("dropped ui update after channel closed", "panic", r)
+		}
+	}()
+	select {
+	case h.uiCh <- msg:
+	default:
+	}
+}
+
+func (h *sessionUpdateHandler) recordMeaningfulUpdate() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.updateCount++
 }
 
 func (h *sessionUpdateHandler) HandleCompletion(err error) error {
@@ -180,6 +263,31 @@ func (h *sessionUpdateHandler) HandleCompletion(err error) error {
 		return nil
 	}
 
+	if verificationErr := h.requiredVerificationError(); verificationErr != nil {
+		if writeErr := writeRenderedLines(
+			h.errWriter,
+			[]string{"ACP session error: " + verificationErr.Error()},
+		); writeErr != nil {
+			h.markDone(verificationErr, true)
+			return fmt.Errorf("write ACP session completion error: %w", writeErr)
+		}
+		h.logger.Error(
+			"acp session missing required verification",
+			"agent_id",
+			h.agentID,
+			"session_id",
+			h.sessionID,
+			"duration",
+			time.Since(h.startedAt),
+			"error",
+			verificationErr,
+			"block_counts",
+			h.snapshotBlockCounts(),
+		)
+		h.markDone(verificationErr, true)
+		return verificationErr
+	}
+
 	h.logger.Info(
 		"acp session completed",
 		"agent_id",
@@ -193,6 +301,162 @@ func (h *sessionUpdateHandler) HandleCompletion(err error) error {
 	)
 	h.markDone(nil, false)
 	return nil
+}
+
+func (h *sessionUpdateHandler) ConfigureRequiredVerification(promptText string) {
+	commands := parseRequiredVerificationCommands(promptText)
+	if len(commands) == 0 {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.verifyCmds = make(map[string]*requiredVerificationState, len(commands))
+	for _, command := range commands {
+		normalized := normalizeVerificationCommand(command)
+		if normalized == "" {
+			continue
+		}
+		h.verifyCmds[normalized] = &requiredVerificationState{Command: command}
+	}
+}
+
+func (h *sessionUpdateHandler) recordVerificationState(blocks []model.ContentBlock) error {
+	if len(blocks) == 0 {
+		return nil
+	}
+
+	var failErr error
+	h.mu.Lock()
+	if len(h.verifyCmds) == 0 {
+		h.mu.Unlock()
+		return nil
+	}
+
+	for _, block := range blocks {
+		if err := h.recordVerificationBlockLocked(block); err != nil && failErr == nil {
+			failErr = err
+		}
+	}
+	failVerification := h.failVerification
+	h.mu.Unlock()
+
+	if failErr != nil && failVerification != nil {
+		failVerification(failErr)
+	}
+	return failErr
+}
+
+func (h *sessionUpdateHandler) recordVerificationBlockLocked(block model.ContentBlock) error {
+	switch block.Type {
+	case model.BlockToolUse:
+		toolUse, err := block.AsToolUse()
+		if err != nil {
+			return nil
+		}
+		return h.recordVerificationToolUseLocked(toolUse)
+	case model.BlockToolResult:
+		toolResult, err := block.AsToolResult()
+		if err != nil {
+			return nil
+		}
+		return h.recordVerificationToolResultLocked(toolResult)
+	default:
+		return nil
+	}
+}
+
+func (h *sessionUpdateHandler) recordVerificationToolUseLocked(toolUse model.ToolUseBlock) error {
+	if toolUse.ID == "" {
+		return nil
+	}
+	tracked := trackedToolUse{
+		Name:    strings.TrimSpace(toolUse.Name),
+		Command: extractToolUseCommand(toolUse),
+	}
+	h.toolUses[toolUse.ID] = tracked
+	if outcome, ok := h.pendingToolResults[toolUse.ID]; ok {
+		delete(h.pendingToolResults, toolUse.ID)
+		return h.applyVerificationOutcomeLocked(tracked.Command, outcome)
+	}
+	return nil
+}
+
+func (h *sessionUpdateHandler) recordVerificationToolResultLocked(toolResult model.ToolResultBlock) error {
+	outcome, ok := parseCommandOutcome(toolResult.Content)
+	if !ok {
+		return nil
+	}
+	toolUse, ok := h.toolUses[toolResult.ToolUseID]
+	if !ok || strings.TrimSpace(toolUse.Command) == "" {
+		h.pendingToolResults[toolResult.ToolUseID] = outcome
+		return nil
+	}
+	return h.applyVerificationOutcomeLocked(toolUse.Command, outcome)
+}
+
+func (h *sessionUpdateHandler) applyVerificationOutcomeLocked(
+	command string,
+	outcome requiredVerificationOutcome,
+) error {
+	normalized := normalizeVerificationCommand(command)
+	state, tracked := h.verifyCmds[normalized]
+	if !tracked {
+		return nil
+	}
+	state.Seen = true
+	state.Outcome = outcome
+	if (!outcome.TimedOut && outcome.ExitCode == 0) || h.failVerification == nil {
+		return nil
+	}
+	trigger := false
+	h.failVerificationOnce.Do(func() {
+		trigger = true
+	})
+	if !trigger {
+		return nil
+	}
+	return &requiredVerificationAbortError{Command: state.Command, Outcome: outcome}
+}
+
+func (h *sessionUpdateHandler) requiredVerificationError() error {
+	if h == nil {
+		return nil
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.verifyCmds) == 0 {
+		return nil
+	}
+
+	var missing []string
+	var failed []string
+	for _, key := range sortedVerificationKeys(h.verifyCmds) {
+		state := h.verifyCmds[key]
+		if !state.Seen {
+			missing = append(missing, state.Command)
+			continue
+		}
+		switch {
+		case state.Outcome.TimedOut:
+			failed = append(failed, fmt.Sprintf("%s (timed out)", state.Command))
+		case state.Outcome.ExitCode != 0:
+			failed = append(failed, fmt.Sprintf("%s (exit %d)", state.Command, state.Outcome.ExitCode))
+		}
+	}
+	switch {
+	case len(failed) > 0 && len(missing) > 0:
+		return fmt.Errorf(
+			"required verification failed: %s; missing required verification: %s",
+			strings.Join(failed, "; "),
+			strings.Join(missing, "; "),
+		)
+	case len(failed) > 0:
+		return fmt.Errorf("required verification failed: %s", strings.Join(failed, "; "))
+	case len(missing) > 0:
+		return fmt.Errorf("missing required verification: %s", strings.Join(missing, "; "))
+	default:
+		return nil
+	}
 }
 
 func (h *sessionUpdateHandler) recordActivity() {
@@ -245,12 +509,31 @@ func (h *sessionUpdateHandler) Snapshot() SessionViewSnapshot {
 	return h.sessionView.snapshot()
 }
 
+func (h *sessionUpdateHandler) HasMeaningfulActivity() bool {
+	if h == nil {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.updateCount > 0
+}
+
 func hasUsage(usage model.Usage) bool {
 	return usage.InputTokens != 0 ||
 		usage.OutputTokens != 0 ||
 		usage.TotalTokens != 0 ||
 		usage.CacheReads != 0 ||
 		usage.CacheWrites != 0
+}
+
+func isMeaningfulSessionUpdate(update model.SessionUpdate) bool {
+	return len(update.Blocks) > 0 ||
+		len(update.ThoughtBlocks) > 0 ||
+		update.Kind != "" ||
+		len(update.PlanEntries) > 0 ||
+		len(update.AvailableCommands) > 0 ||
+		strings.TrimSpace(update.CurrentModeID) != "" ||
+		hasUsage(update.Usage)
 }
 
 func cloneContentBlocks(blocks []model.ContentBlock) []model.ContentBlock {
@@ -266,6 +549,102 @@ func cloneContentBlocks(blocks []model.ContentBlock) []model.ContentBlock {
 		}
 	}
 	return cloned
+}
+
+var requiredVerificationFencePattern = regexp.MustCompile("(?is)required verification:\\s*```(?:bash|sh)?\\s*(.*?)```")
+var ansiEscapePattern = regexp.MustCompile(`\x1b\[[0-9;?]*[[:alpha:]]`)
+var commandTimedOutPattern = regexp.MustCompile(`(?mi)Command timed out after\s+\d+\s+seconds`)
+
+var exitCodePattern = regexp.MustCompile(
+	`(?mi)(?:^|\b)(?:EXIT:\s*|Command exited with code\s+|Command failed with exit code\s+)(-?\d+)\b`,
+)
+var exitCaptureSuffixPattern = regexp.MustCompile(`\s*(?:2>\s*&1\s*)?;\s*echo\s+["']?EXIT\s*:\s*\$\?["']?\s*$`)
+var stderrCaptureSuffixPattern = regexp.MustCompile(`\s*2>\s*&1\s*$`)
+
+func parseRequiredVerificationCommands(promptText string) []string {
+	matches := requiredVerificationFencePattern.FindStringSubmatch(promptText)
+	if len(matches) < 2 {
+		return nil
+	}
+	lines := strings.Split(matches[1], "\n")
+	commands := make([]string, 0, len(lines))
+	for _, line := range lines {
+		command := strings.TrimSpace(line)
+		if command == "" || strings.HasPrefix(command, "#") {
+			continue
+		}
+		commands = append(commands, command)
+	}
+	return commands
+}
+
+func normalizeVerificationCommand(command string) string {
+	command = strings.TrimSpace(command)
+	if command == "" {
+		return ""
+	}
+	command = strings.ReplaceAll(command, "\r\n", "\n")
+	command = strings.ReplaceAll(command, "\r", "\n")
+	command = strings.ReplaceAll(command, "\n", " ")
+	command = exitCaptureSuffixPattern.ReplaceAllString(command, "")
+	command = stderrCaptureSuffixPattern.ReplaceAllString(command, "")
+	fields := strings.Fields(command)
+	return strings.TrimSpace(strings.Join(fields, " "))
+}
+
+func extractToolUseCommand(toolUse model.ToolUseBlock) string {
+	for _, payload := range []json.RawMessage{toolUse.Input, toolUse.RawInput} {
+		if len(payload) == 0 {
+			continue
+		}
+		var parsed map[string]any
+		if err := json.Unmarshal(payload, &parsed); err != nil {
+			continue
+		}
+		command, ok := parsed["command"].(string)
+		if ok && strings.TrimSpace(command) != "" {
+			return command
+		}
+	}
+	return ""
+}
+
+func parseCommandOutcome(content string) (requiredVerificationOutcome, bool) {
+	content = ansiEscapePattern.ReplaceAllString(content, "")
+	if commandTimedOutPattern.MatchString(content) {
+		return requiredVerificationOutcome{ExitCode: -1, TimedOut: true}, true
+	}
+	matches := exitCodePattern.FindAllStringSubmatch(content, -1)
+	if len(matches) == 0 {
+		return requiredVerificationOutcome{}, false
+	}
+	last := matches[len(matches)-1]
+	if len(last) < 2 {
+		return requiredVerificationOutcome{}, false
+	}
+	var exitCode int
+	_, err := fmt.Sscanf(last[1], "%d", &exitCode)
+	if err != nil {
+		return requiredVerificationOutcome{}, false
+	}
+	return requiredVerificationOutcome{ExitCode: exitCode}, true
+}
+
+func parseCommandExitCode(content string) (int, bool) {
+	outcome, ok := parseCommandOutcome(content)
+	if !ok || outcome.TimedOut {
+		return 0, false
+	}
+	return outcome.ExitCode, true
+}
+
+func sortedVerificationKeys(commands map[string]*requiredVerificationState) []string {
+	keys := make([]string, 0, len(commands))
+	for key := range commands {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 func formatBlockTypes(blocks []model.ContentBlock) string {

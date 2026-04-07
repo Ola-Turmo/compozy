@@ -523,6 +523,22 @@ func TestBuildConfigUsesExecFieldsForExecWorkflow(t *testing.T) {
 	}
 }
 
+func TestBuildConfigNormalizesPiReasoningDefaultToHigh(t *testing.T) {
+	t.Parallel()
+
+	state := newCommandState(commandKindExec, core.ModeExec)
+	state.ide = string(core.IDEPi)
+	state.reasoningEffort = "medium"
+
+	cfg, err := state.buildConfig()
+	if err != nil {
+		t.Fatalf("buildConfig: %v", err)
+	}
+	if cfg.ReasoningEffort != "high" {
+		t.Fatalf("expected pi reasoning default to normalize to high, got %q", cfg.ReasoningEffort)
+	}
+}
+
 func TestResolveExecPromptSourceHandlesPromptVariants(t *testing.T) {
 	t.Parallel()
 

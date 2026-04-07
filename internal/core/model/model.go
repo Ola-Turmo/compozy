@@ -20,7 +20,7 @@ const (
 	DefaultClaudeModel       = "opus"
 	DefaultCursorModel       = "composer-1"
 	DefaultOpenCodeModel     = "anthropic/claude-opus-4-6"
-	DefaultPiModel           = "anthropic/claude-opus-4-6"
+	DefaultPiModel           = "minimax/MiniMax-M2.7"
 	DefaultGeminiModel       = "gemini-2.5-pro"
 	DefaultCopilotModel      = "claude-sonnet-4.6"
 	DefaultActivityTimeout   = 10 * time.Minute
@@ -104,7 +104,7 @@ func (cfg *RuntimeConfig) ApplyDefaults() {
 		cfg.TailLines = 0
 	}
 	if cfg.ReasoningEffort == "" {
-		cfg.ReasoningEffort = "medium"
+		cfg.ReasoningEffort = DefaultReasoningEffort(cfg.IDE)
 	}
 	if cfg.AccessMode == "" {
 		cfg.AccessMode = AccessModeFull
@@ -121,6 +121,13 @@ func (cfg *RuntimeConfig) ApplyDefaults() {
 	if cfg.RetryBackoffMultiplier <= 0 {
 		cfg.RetryBackoffMultiplier = 1.5
 	}
+}
+
+func DefaultReasoningEffort(ide string) string {
+	if strings.TrimSpace(ide) == IDEPi {
+		return "high"
+	}
+	return "medium"
 }
 
 func TasksBaseDir() string {

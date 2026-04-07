@@ -135,7 +135,18 @@ func TestJobRunnerRetriesRetryableACPSetupFailureThenSucceeds(t *testing.T) {
 	})
 	secondClient := newFakeACPClient(func(_ context.Context, _ agent.SessionRequest) (agent.Session, error) {
 		session := newFakeACPSession("sess-setup-retry")
-		go session.finish(nil)
+		go func() {
+			textBlock, err := model.NewContentBlock(model.TextBlock{Text: "setup retry succeeded"})
+			if err != nil {
+				return
+			}
+			session.publish(model.SessionUpdate{
+				Kind:   model.UpdateKindAgentMessageChunk,
+				Blocks: []model.ContentBlock{textBlock},
+				Status: model.StatusRunning,
+			})
+			session.finish(nil)
+		}()
 		return session, nil
 	})
 	installFakeACPClients(t, firstClient, secondClient)
@@ -284,7 +295,18 @@ func TestJobRunnerSuccessRunsTaskPostSuccessHook(t *testing.T) {
 
 	successClient := newFakeACPClient(func(_ context.Context, _ agent.SessionRequest) (agent.Session, error) {
 		session := newFakeACPSession("sess-task")
-		go session.finish(nil)
+		go func() {
+			textBlock, err := model.NewContentBlock(model.TextBlock{Text: "task completed"})
+			if err != nil {
+				return
+			}
+			session.publish(model.SessionUpdate{
+				Kind:   model.UpdateKindAgentMessageChunk,
+				Blocks: []model.ContentBlock{textBlock},
+				Status: model.StatusRunning,
+			})
+			session.finish(nil)
+		}()
 		return session, nil
 	})
 	installFakeACPClients(t, successClient)
@@ -323,6 +345,74 @@ func TestJobRunnerSuccessRunsTaskPostSuccessHook(t *testing.T) {
 	}
 	if !strings.Contains(string(updatedTask), "status: completed") {
 		t.Fatalf("expected task hook to mark file completed, got:\n%s", string(updatedTask))
+	}
+}
+
+func TestJobRunnerEmptySuccessfulSessionFailsAndLeavesTaskPending(t *testing.T) {
+	tmpDir := t.TempDir()
+	tasksDir := filepath.Join(tmpDir, ".compozy", "tasks", "demo")
+	if err := os.MkdirAll(tasksDir, 0o755); err != nil {
+		t.Fatalf("mkdir tasks dir: %v", err)
+	}
+	writeRunTaskFile(t, tasksDir, "task_01.md", "pending")
+
+	taskPath := filepath.Join(tasksDir, "task_01.md")
+	taskContent, err := os.ReadFile(taskPath)
+	if err != nil {
+		t.Fatalf("read task file: %v", err)
+	}
+
+	emptyClient := newFakeACPClient(func(_ context.Context, _ agent.SessionRequest) (agent.Session, error) {
+		session := newFakeACPSession("sess-empty")
+		go session.finish(nil)
+		return session, nil
+	})
+	installFakeACPClients(t, emptyClient)
+
+	job := newTestACPJob(tmpDir)
+	job.groups = map[string][]model.IssueEntry{
+		"task_01": {{
+			Name:     "task_01.md",
+			AbsPath:  taskPath,
+			Content:  string(taskContent),
+			CodeFile: "task_01",
+		}},
+	}
+	execCtx := &jobExecutionContext{
+		cfg: &config{
+			ide:                    model.IDECodex,
+			model:                  "test-model",
+			reasoningEffort:        "medium",
+			mode:                   model.ExecutionModePRDTasks,
+			tasksDir:               tasksDir,
+			retryBackoffMultiplier: 2,
+			timeout:                time.Second,
+		},
+		cwd: tmpDir,
+	}
+
+	runner := newJobRunner(0, &job, execCtx)
+	runner.run(context.Background())
+
+	if got := runner.lifecycle.state; got != jobPhaseFailed {
+		t.Fatalf("expected failed lifecycle state, got %s", got)
+	}
+	if got := atomic.LoadInt32(&execCtx.failed); got != 1 {
+		t.Fatalf("expected failed jobs counter to be 1, got %d", got)
+	}
+	updatedTask, err := os.ReadFile(taskPath)
+	if err != nil {
+		t.Fatalf("read updated task file: %v", err)
+	}
+	if !strings.Contains(string(updatedTask), "status: pending") {
+		t.Fatalf("expected task to remain pending, got:\n%s", string(updatedTask))
+	}
+	errLog, err := os.ReadFile(job.errLog)
+	if err != nil {
+		t.Fatalf("read err log: %v", err)
+	}
+	if !strings.Contains(string(errLog), "ACP session ended without meaningful updates") {
+		t.Fatalf("expected empty-session error in err log, got %q", string(errLog))
 	}
 }
 
@@ -729,6 +819,46 @@ func TestJobLifecycleMarkGiveUpRecordsFailure(t *testing.T) {
 		errLog:   "task_01.err.log",
 		err:      errors.New("boom"),
 	})
+
+	if got := lifecycle.state; got != jobPhaseFailed {
+		t.Fatalf("expected failed state, got %s", got)
+	}
+	if got := atomic.LoadInt32(&execCtx.failed); got != 1 {
+		t.Fatalf("expected failed counter 1, got %d", got)
+	}
+	if len(execCtx.failures) != 1 || execCtx.failures[0].exitCode != 23 {
+		t.Fatalf("expected recorded failure, got %#v", execCtx.failures)
+	}
+}
+
+func TestJobLifecycleMarkGiveUpDoesNotBlockOnFullUIChannel(t *testing.T) {
+	uiCh := make(chan uiMsg, 1)
+	uiCh <- jobUpdateMsg{Index: 99}
+
+	execCtx := &jobExecutionContext{uiCh: uiCh}
+	lifecycle := newJobLifecycle(0, &job{
+		codeFiles: []string{"task_01"},
+		outLog:    "task_01.out.log",
+		errLog:    "task_01.err.log",
+	}, execCtx)
+
+	done := make(chan struct{})
+	go func() {
+		lifecycle.markGiveUp(failInfo{
+			codeFile: "task_01",
+			exitCode: 23,
+			outLog:   "task_01.out.log",
+			errLog:   "task_01.err.log",
+			err:      errors.New("boom"),
+		})
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(200 * time.Millisecond):
+		t.Fatal("markGiveUp blocked on a full UI channel")
+	}
 
 	if got := lifecycle.state; got != jobPhaseFailed {
 		t.Fatalf("expected failed state, got %s", got)

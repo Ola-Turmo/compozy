@@ -384,7 +384,7 @@ func (fb *formBuilder) addModelField(target *string) {
 			Title("Model (optional)").
 			Placeholder("auto").
 			Description("Model override (defaults: codex/droid=gpt-5.4, " +
-				"claude=opus, opencode/pi=anthropic/claude-opus-4-6, gemini=gemini-2.5-pro)").
+				"claude=opus, opencode=anthropic/claude-opus-4-6, pi=minimax/MiniMax-M2.7, gemini=gemini-2.5-pro)").
 			Value(target)
 	})
 }
@@ -407,7 +407,7 @@ func (fb *formBuilder) addReasoningEffortField(target *string) {
 		return huh.NewSelect[string]().
 			Key("reasoning-effort").
 			Title("Reasoning Effort").
-			Description("Model reasoning effort level (applies to Codex, Claude, Droid, OpenCode, and Pi)").
+			Description("Model reasoning effort level (Pi defaults to high; applies to Codex, Claude, Droid, OpenCode, and Pi)").
 			Options(
 				huh.NewOption("Low", "low"),
 				huh.NewOption("Medium", "medium"),

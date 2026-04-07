@@ -33,6 +33,7 @@ BEFORE claiming any status or expressing satisfaction:
    - If NO: State actual status with evidence
    - If YES: State claim WITH evidence
 5. ONLY THEN: Make the claim
+6. IF A REQUIRED VERIFICATION LIST EXISTS: Continue until every listed command has been executed or one has failed/timed out
 
 Skip any step = lying, not verifying
 ```
@@ -47,6 +48,9 @@ Match the verification scope to the claim scope:
 A narrow verification does not support a broad claim. Running `make test` alone does not justify "task complete." Running the linter alone does not justify "ready to commit." The verification scope must be equal to or broader than the claim scope.
 
 **If in doubt, run the full pipeline.** Over-verification wastes minutes. Under-verification wastes hours.
+
+If the caller or task specification provides an explicit `Required verification` list, that list becomes mandatory. Run every listed command in the order given. Do not stop after a passing prefix, and do not substitute a different command unless the task explicitly allows it.
+If a required verification command exits non-zero or times out, stop the sequence immediately. Do not continue to later required verification commands in that same verification pass, and do not downgrade the failure as unrelated.
 
 **Passing pipeline != meeting requirements.** A green build proves the code compiles, lints, and passes existing tests. It does not prove the implementation matches the requirements. For "task complete" or "requirements met" claims, also verify the deliverables against the original specification — line by line, not by assumption.
 
@@ -111,6 +115,15 @@ Commits and PRs are permanent artifacts. They require the highest verification s
 3. Confirm no unrelated files are staged.
 
 If the full pipeline has not passed in this session after the last code change, the commit or PR must not proceed.
+
+A verification command that times out is a failure, not a soft warning.
+
+If a command prints earlier failures and later passes, only the latest clean rerun counts. Do not cite stale failing output as success, and do not cite narrative text when the command exit status or timeout says otherwise.
+
+**Before `git push`:**
+1. Confirm the commit you are about to push still matches the tree that passed verification.
+2. If additional code changes happened after the last clean verification, run the required verification again.
+3. Do not push if any required verification command in this session exited non-zero or timed out after the last code change.
 
 ## Verification Report Template
 

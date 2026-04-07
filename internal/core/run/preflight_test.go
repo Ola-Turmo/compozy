@@ -287,9 +287,12 @@ func TestResolvePreflightStderrAndIsInteractiveHelpers(t *testing.T) {
 	if got := resolvePreflightStderr(buf); got != buf {
 		t.Fatalf("expected explicit stderr writer to be preserved")
 	}
+	captureExecuteStreamsMu.Lock()
 	if got := resolvePreflightStderr(nil); got != os.Stderr {
+		captureExecuteStreamsMu.Unlock()
 		t.Fatalf("expected nil stderr to fall back to os.Stderr")
 	}
+	captureExecuteStreamsMu.Unlock()
 	if isInteractive(nil) {
 		t.Fatal("expected nil interactive callback to be false")
 	}

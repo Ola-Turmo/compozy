@@ -104,6 +104,7 @@ func setupSessionExecution(
 	aggregateUsage *model.Usage,
 	aggregateMu *sync.Mutex,
 	activity *activityMonitor,
+	verificationFailure func(error),
 	logger *slog.Logger,
 	trackClient func(agent.Client) func(),
 ) (*sessionExecution, error) {
@@ -148,6 +149,8 @@ func setupSessionExecution(
 		aggregateMu,
 		activity,
 	)
+	handler.ConfigureRequiredVerification(string(job.prompt))
+	handler.SetVerificationFailureCallback(verificationFailure)
 	logger.Info(
 		"acp session created",
 		"agent_id",

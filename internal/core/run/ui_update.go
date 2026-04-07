@@ -46,6 +46,9 @@ func (m *uiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.failures = append(m.failures, v.Failure)
 		return m, nil
 	case drainMsg:
+		if m.isRunComplete() {
+			return m, tea.Quit
+		}
 		return m, nil
 	default:
 		return m, nil

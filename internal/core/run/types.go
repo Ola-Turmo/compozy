@@ -1,9 +1,16 @@
 package run
 
 import (
+	"os"
 	"time"
 
 	"github.com/compozy/compozy/internal/core/model"
+)
+
+var (
+	uiStdin  = func() *os.File { return os.Stdin }
+	uiStdout = func() *os.File { return os.Stdout }
+	uiStderr = func() *os.File { return os.Stderr }
 )
 
 const (
@@ -304,7 +311,22 @@ func (cfg *config) humanOutputEnabled() bool {
 }
 
 func (cfg *config) uiEnabled() bool {
-	return cfg != nil && cfg.humanOutputEnabled() && !cfg.dryRun
+	return cfg != nil && cfg.humanOutputEnabled() && !cfg.dryRun && uiTerminalReady()
+}
+
+func uiTerminalReady() bool {
+	return isTerminalFile(uiStdin()) && isTerminalFile(uiStdout()) && isTerminalFile(uiStderr())
+}
+
+func isTerminalFile(file *os.File) bool {
+	if file == nil {
+		return false
+	}
+	info, err := file.Stat()
+	if err != nil {
+		return false
+	}
+	return info.Mode()&os.ModeCharDevice != 0
 }
 
 func newConfig(src *model.RuntimeConfig, runArtifacts model.RunArtifacts) *config {

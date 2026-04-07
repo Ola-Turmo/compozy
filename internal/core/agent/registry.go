@@ -29,6 +29,7 @@ type Spec struct {
 	DocsURL            string
 	InstallHint        string
 	FullAccessModeID   string
+	ReasoningModeID    func(reasoningEffort string) string
 	BootstrapArgs      func(modelName, reasoningEffort string, addDirs []string, accessMode string) []string
 }
 
@@ -183,8 +184,9 @@ var (
 					FixedArgs: []string{"--yes", "pi-acp"},
 				},
 			},
-			DocsURL:     "https://github.com/svkozak/pi-acp",
-			InstallHint: "Install `pi-acp` and expose the `pi-acp` binary on PATH.",
+			DocsURL:         "https://github.com/svkozak/pi-acp",
+			InstallHint:     "Install `pi-acp` and expose the `pi-acp` binary on PATH.",
+			ReasoningModeID: strings.TrimSpace,
 			BootstrapArgs: func(_ string, _ string, _ []string, _ string) []string {
 				return nil
 			},
@@ -695,7 +697,12 @@ func (s Spec) probeCommand() []string {
 	return s.primaryLauncher().probeCommand()
 }
 
-func (s Spec) sessionModeForAccess(accessMode string) string {
+func (s Spec) sessionModeID(accessMode, reasoningEffort string) string {
+	if s.ReasoningModeID != nil {
+		if modeID := strings.TrimSpace(s.ReasoningModeID(reasoningEffort)); modeID != "" {
+			return modeID
+		}
+	}
 	if accessMode == model.AccessModeFull {
 		return s.FullAccessModeID
 	}

@@ -21,6 +21,8 @@ import (
 	"github.com/compozy/compozy/internal/core/model"
 )
 
+var captureExecuteStreamsMu sync.Mutex
+
 func TestExecuteJobWithTimeoutACPFullPipelineRoutesTypedBlocks(t *testing.T) {
 	tmpDir := t.TempDir()
 	installACPHelperOnPath(t, []runACPHelperScenario{{
@@ -210,6 +212,355 @@ func TestExecuteJobWithTimeoutACPFailedToolCallDoesNotFailJob(t *testing.T) {
 	}
 	if strings.Contains(string(errLog), "ACP session error:") {
 		t.Fatalf("expected no terminal ACP session error in err log, got %q", string(errLog))
+	}
+}
+
+func TestExecuteJobWithTimeoutACPRequiredVerificationFailureFailsJob(t *testing.T) {
+	tmpDir := t.TempDir()
+	installACPHelperOnPath(t, []runACPHelperScenario{{
+		Updates: []acp.SessionUpdate{
+			acp.StartToolCall(
+				acp.ToolCallId("tool-1"),
+				"Run verification",
+				acp.WithStartRawInput(map[string]any{"command": "cd /repo && pnpm test:run 2>&1"}),
+			),
+			acp.UpdateToolCall(
+				acp.ToolCallId("tool-1"),
+				acp.WithUpdateStatus(acp.ToolCallStatusCompleted),
+				acp.WithUpdateContent([]acp.ToolCallContent{
+					acp.ToolContent(
+						acp.TextBlock(
+							"\x1b[41m\x1b[30mELIFECYCLE\x1b[39m\x1b[49m \x1b[31mCommand failed with exit code 1.\x1b[39m\nCommand exited with code 1",
+						),
+					),
+				}),
+			),
+		},
+	}})
+
+	job := newTestACPJob(tmpDir)
+	job.prompt = []byte(strings.Join([]string{
+		"finish the task",
+		"",
+		"Required verification:",
+		"```bash",
+		"cd /repo && pnpm test:run",
+		"```",
+	}, "\n"))
+	result := executeJobWithTimeout(
+		context.Background(),
+		&config{
+			ide:                    model.IDECodex,
+			model:                  "",
+			reasoningEffort:        "medium",
+			retryBackoffMultiplier: 2,
+		},
+		&job,
+		tmpDir,
+		false,
+		nil,
+		0,
+		time.Second,
+		nil,
+		nil,
+		nil,
+	)
+
+	if got := result.status; got != attemptStatusFailure {
+		t.Fatalf("expected failure status, got %s (%v)", got, result.failure)
+	}
+	if result.failure == nil || !strings.Contains(result.failure.err.Error(), "required verification failed") {
+		t.Fatalf("expected required verification failure, got %#v", result.failure)
+	}
+	if result.failure.exitCode != 1 {
+		t.Fatalf("expected required verification exit code 1, got %#v", result.failure)
+	}
+
+	errLog, err := os.ReadFile(job.errLog)
+	if err != nil {
+		t.Fatalf("read err log: %v", err)
+	}
+	if !strings.Contains(string(errLog), "ACP session error: required verification failed") {
+		t.Fatalf("expected verification failure in err log, got %q", string(errLog))
+	}
+}
+
+func TestExecuteJobWithTimeoutACPRequiredVerificationFailureCancelsSessionEarly(t *testing.T) {
+	tmpDir := t.TempDir()
+	installACPHelperOnPath(t, []runACPHelperScenario{{
+		Updates: []acp.SessionUpdate{
+			acp.StartToolCall(
+				acp.ToolCallId("tool-1"),
+				"Run verification",
+				acp.WithStartRawInput(map[string]any{"command": "cd /repo && pnpm test:run"}),
+			),
+			acp.UpdateToolCall(
+				acp.ToolCallId("tool-1"),
+				acp.WithUpdateStatus(acp.ToolCallStatusCompleted),
+				acp.WithUpdateContent([]acp.ToolCallContent{
+					acp.ToolContent(acp.TextBlock("tests failed\nEXIT: 1")),
+				}),
+			),
+		},
+		BlockUntilCancel: true,
+	}})
+
+	job := newTestACPJob(tmpDir)
+	job.prompt = []byte(strings.Join([]string{
+		"finish the task",
+		"",
+		"Required verification:",
+		"```bash",
+		"cd /repo && pnpm test:run",
+		"cd /repo && pnpm build",
+		"```",
+	}, "\n"))
+	result := executeJobWithTimeout(
+		context.Background(),
+		&config{
+			ide:                    model.IDECodex,
+			model:                  "",
+			reasoningEffort:        "medium",
+			retryBackoffMultiplier: 2,
+		},
+		&job,
+		tmpDir,
+		false,
+		nil,
+		0,
+		time.Second,
+		nil,
+		nil,
+		nil,
+	)
+
+	if got := result.status; got != attemptStatusFailure {
+		t.Fatalf("expected failure status, got %s (%v)", got, result.failure)
+	}
+	if result.failure == nil || !strings.Contains(result.failure.err.Error(), "required verification failed") {
+		t.Fatalf("expected required verification failure, got %#v", result.failure)
+	}
+
+	errLog, err := os.ReadFile(job.errLog)
+	if err != nil {
+		t.Fatalf("read err log: %v", err)
+	}
+	if !strings.Contains(
+		string(errLog),
+		"ACP session error: required verification failed: cd /repo && pnpm test:run (exit 1)",
+	) {
+		t.Fatalf("expected early verification failure in err log, got %q", string(errLog))
+	}
+	if strings.Contains(string(errLog), "missing required verification") {
+		t.Fatalf("expected early cancellation to avoid missing-verification noise, got %q", string(errLog))
+	}
+}
+func TestExecuteJobWithTimeoutACPRequiredVerificationTimeoutCancelsSessionEarly(t *testing.T) {
+	tmpDir := t.TempDir()
+	installACPHelperOnPath(t, []runACPHelperScenario{{
+		Updates: []acp.SessionUpdate{
+			acp.StartToolCall(
+				acp.ToolCallId("tool-1"),
+				"Run verification",
+				acp.WithStartRawInput(map[string]any{"command": `cd /repo && pnpm -r typecheck 2>&1; echo "EXIT: $?"`}),
+			),
+			acp.UpdateToolCall(
+				acp.ToolCallId("tool-1"),
+				acp.WithUpdateStatus(acp.ToolCallStatusFailed),
+				acp.WithUpdateContent([]acp.ToolCallContent{
+					acp.ToolContent(acp.TextBlock("Command timed out after 120 seconds")),
+				}),
+			),
+		},
+		BlockUntilCancel: true,
+	}})
+
+	job := newTestACPJob(tmpDir)
+	job.prompt = []byte(strings.Join([]string{
+		"finish the task",
+		"",
+		"Required verification:",
+		"```bash",
+		"cd /repo && pnpm -r typecheck",
+		"cd /repo && pnpm test:run",
+		"```",
+	}, "\n"))
+	result := executeJobWithTimeout(
+		context.Background(),
+		&config{
+			ide:                    model.IDECodex,
+			model:                  "",
+			reasoningEffort:        "medium",
+			retryBackoffMultiplier: 2,
+		},
+		&job,
+		tmpDir,
+		false,
+		nil,
+		0,
+		time.Second,
+		nil,
+		nil,
+		nil,
+	)
+
+	if got := result.status; got != attemptStatusFailure {
+		t.Fatalf("expected failure status, got %s (%v)", got, result.failure)
+	}
+	if result.failure == nil || !strings.Contains(result.failure.err.Error(), "required verification timed out") {
+		t.Fatalf("expected required verification timeout, got %#v", result.failure)
+	}
+	if result.failure.exitCode != exitCodeTimeout {
+		t.Fatalf("expected required verification timeout exit code %d, got %#v", exitCodeTimeout, result.failure)
+	}
+
+	errLog, err := os.ReadFile(job.errLog)
+	if err != nil {
+		t.Fatalf("read err log: %v", err)
+	}
+	if !strings.Contains(
+		string(errLog),
+		"ACP session error: required verification timed out: cd /repo && pnpm -r typecheck",
+	) {
+		t.Fatalf("expected early verification timeout in err log, got %q", string(errLog))
+	}
+	if strings.Contains(string(errLog), "missing required verification") {
+		t.Fatalf("expected early cancellation to avoid missing-verification noise, got %q", string(errLog))
+	}
+}
+
+func TestExecuteJobWithTimeoutACPRequiredVerificationTimeoutIgnoresLateToolUpdates(t *testing.T) {
+	tmpDir := t.TempDir()
+	installACPHelperOnPath(t, []runACPHelperScenario{{
+		Updates: []acp.SessionUpdate{
+			acp.StartToolCall(
+				acp.ToolCallId("tool-1"),
+				"Run verification",
+				acp.WithStartRawInput(map[string]any{"command": `cd /repo && pnpm -r typecheck 2>&1; echo "EXIT: $?"`}),
+			),
+			acp.UpdateToolCall(
+				acp.ToolCallId("tool-1"),
+				acp.WithUpdateStatus(acp.ToolCallStatusFailed),
+				acp.WithUpdateContent([]acp.ToolCallContent{
+					acp.ToolContent(acp.TextBlock("Command timed out after 120 seconds")),
+				}),
+			),
+		},
+		UpdatesAfterCancel: []acp.SessionUpdate{
+			acp.StartToolCall(
+				acp.ToolCallId("tool-2"),
+				"Late retry",
+				acp.WithStartRawInput(
+					map[string]any{"command": "cd /repo && pnpm -r typecheck 2>&1; echo \"EXIT:$?\""},
+				),
+			),
+			acp.UpdateToolCall(
+				acp.ToolCallId("tool-2"),
+				acp.WithUpdateStatus(acp.ToolCallStatusInProgress),
+				acp.WithUpdateContent([]acp.ToolCallContent{
+					acp.ToolContent(acp.TextBlock("late retry should not be rendered")),
+				}),
+			),
+		},
+		PostCancelDelayMillis: 10,
+		BlockUntilCancel:      true,
+	}})
+
+	job := newTestACPJob(tmpDir)
+	job.prompt = []byte(strings.Join([]string{
+		"finish the task",
+		"",
+		"Required verification:",
+		"```bash",
+		"cd /repo && pnpm -r typecheck",
+		"```",
+	}, "\n"))
+	result := executeJobWithTimeout(
+		context.Background(),
+		&config{
+			ide:                    model.IDECodex,
+			model:                  "",
+			reasoningEffort:        "medium",
+			retryBackoffMultiplier: 2,
+		},
+		&job,
+		tmpDir,
+		false,
+		nil,
+		0,
+		time.Second,
+		nil,
+		nil,
+		nil,
+	)
+
+	if got := result.status; got != attemptStatusFailure {
+		t.Fatalf("expected failure status, got %s (%v)", got, result.failure)
+	}
+	if result.failure == nil || !strings.Contains(result.failure.err.Error(), "required verification timed out") {
+		t.Fatalf("expected required verification timeout, got %#v", result.failure)
+	}
+
+	outLog, err := os.ReadFile(job.outLog)
+	if err != nil {
+		t.Fatalf("read out log: %v", err)
+	}
+	if strings.Contains(string(outLog), "call_function_tool-2") ||
+		strings.Contains(string(outLog), "late retry should not be rendered") ||
+		strings.Contains(string(outLog), "Late retry") {
+		t.Fatalf("expected post-cancel tool updates to be ignored, got %q", string(outLog))
+	}
+}
+
+func TestExecuteJobWithTimeoutACPEmptySessionBeatsRequiredVerificationFailure(t *testing.T) {
+	tmpDir := t.TempDir()
+	installACPHelperOnPath(t, []runACPHelperScenario{{}})
+
+	job := newTestACPJob(tmpDir)
+	job.prompt = []byte(strings.Join([]string{
+		"finish the task",
+		"",
+		"Required verification:",
+		"```bash",
+		"cd /repo && pnpm test:run",
+		"```",
+	}, "\n"))
+	result := executeJobWithTimeout(
+		context.Background(),
+		&config{
+			ide:                    model.IDECodex,
+			model:                  "",
+			reasoningEffort:        "medium",
+			retryBackoffMultiplier: 2,
+		},
+		&job,
+		tmpDir,
+		false,
+		nil,
+		0,
+		time.Second,
+		nil,
+		nil,
+		nil,
+	)
+
+	if got := result.status; got != attemptStatusFailure {
+		t.Fatalf("expected failure status, got %s (%v)", got, result.failure)
+	}
+	if result.failure == nil ||
+		!strings.Contains(result.failure.err.Error(), "ACP session ended without meaningful updates") {
+		t.Fatalf("expected empty-session failure, got %#v", result.failure)
+	}
+
+	errLog, err := os.ReadFile(job.errLog)
+	if err != nil {
+		t.Fatalf("read err log: %v", err)
+	}
+	if !strings.Contains(string(errLog), "ACP session ended without meaningful updates") {
+		t.Fatalf("expected empty-session error in err log, got %q", string(errLog))
+	}
+	if strings.Contains(string(errLog), "missing required verification") {
+		t.Fatalf("expected empty-session error to take precedence, got %q", string(errLog))
 	}
 }
 
@@ -911,6 +1262,8 @@ type runACPHelperScenario struct {
 	ReplayUpdatesOnLoad     []acp.SessionUpdate       `json:"replay_updates_on_load,omitempty"`
 	SessionMeta             map[string]any            `json:"session_meta,omitempty"`
 	Updates                 []acp.SessionUpdate       `json:"updates,omitempty"`
+	UpdatesAfterCancel      []acp.SessionUpdate       `json:"updates_after_cancel,omitempty"`
+	PostCancelDelayMillis   int                       `json:"post_cancel_delay_millis,omitempty"`
 	StopReason              string                    `json:"stop_reason,omitempty"`
 	BlockUntilCancel        bool                      `json:"block_until_cancel,omitempty"`
 	NewSessionError         *runACPHelperRequestError `json:"new_session_error,omitempty"`
@@ -1004,6 +1357,17 @@ func (a *runACPHelperAgent) Prompt(ctx context.Context, req acp.PromptRequest) (
 
 	if a.scenario.BlockUntilCancel {
 		<-ctx.Done()
+		if delay := a.scenario.PostCancelDelayMillis; delay > 0 {
+			time.Sleep(time.Duration(delay) * time.Millisecond)
+		}
+		for _, update := range a.scenario.UpdatesAfterCancel {
+			if err := a.conn.SessionUpdate(context.Background(), acp.SessionNotification{
+				SessionId: acp.SessionId(a.sessionID),
+				Update:    update,
+			}); err != nil {
+				return acp.PromptResponse{}, err
+			}
+		}
 		return acp.PromptResponse{StopReason: acp.StopReasonCancelled}, nil
 	}
 
@@ -1136,6 +1500,9 @@ func helperPromptText(blocks []acp.ContentBlock) string {
 
 func captureExecuteStreams(t *testing.T, fn func() error) (string, string, error) {
 	t.Helper()
+
+	captureExecuteStreamsMu.Lock()
+	defer captureExecuteStreamsMu.Unlock()
 
 	originalStdout := os.Stdout
 	originalStderr := os.Stderr
@@ -1270,6 +1637,14 @@ func newPromptReportingACPClient(
 				<-release
 			}
 			finished <- taskName
+			textBlock, err := model.NewContentBlock(model.TextBlock{Text: "completed " + taskName})
+			if err == nil {
+				session.publish(model.SessionUpdate{
+					Kind:   model.UpdateKindAgentMessageChunk,
+					Blocks: []model.ContentBlock{textBlock},
+					Status: model.StatusRunning,
+				})
+			}
 			session.finish(nil)
 		}()
 		return session, nil
